@@ -161,6 +161,10 @@ public:
         config_.instructions         = config.instructions;
         config_.use_model_crutch     = config.use_model_crutch;
         config_.control_model        = config.control_model;  // not this agent's: Agent control reads it from Settings()
+        config_.speech_engine        = config.speech_engine;  // nor these: Speak's (AgentTab)
+        config_.speech_model         = config.speech_model;
+        config_.speech_vad_model     = config.speech_vad_model;
+        config_.speech_language      = config.speech_language;
 
         harness_.SetModel(config_.model);
         harness_.SetModelOptions(ChatOptions(config_));

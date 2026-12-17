@@ -105,6 +105,7 @@ public:
 
         name_           = config.agent_name;
         task_max_steps_ = config.autonomous_max_steps;
+        session_->voice.Use(SpeechSettings(config));
         // No worker yet, so no lock: the life it lived before, rested for the time the program was closed.
         life_file_  = config.LifeFile();
         life_found_ = session_->body.Load(life_file_);
@@ -211,6 +212,7 @@ public:
         session_->agent->ApplySettings(config);
         session_->task->ApplySettings(config);
         session_->control->ApplySettings(config);
+        session_->voice.Use(SpeechSettings(config));  // NOTE: a Speak in progress ends with the engine it has
         task_max_steps_ = config.autonomous_max_steps;
     }
 
@@ -408,6 +410,11 @@ private:
     static constexpr std::chrono::seconds kSaveLifeEvery{30};
 
     ChatAgent& Agent() { return *session_->agent; }
+
+    // The speech engine the settings name, for Speak and Agent control (speech/SpeechToText.hpp).
+    static SpeechToText::Settings SpeechSettings(const ChatAgentConfig& config) {
+        return {config.speech_engine, config.speech_model, config.speech_vad_model, config.speech_language};
+    }
 
     /*
      * The time since the last frame goes by for the agent's body (EndocrineSystem::Live), and body_view_ takes
@@ -817,9 +824,10 @@ private:
             ImGui::SetTooltip("Speak sends the message as soon as you stop talking, without Enter or a click.");
         }
         ImGui::SameLine();
-        const SpeechRecognizer::Stage stage = session_->voice.Now();
-        ImGui::TextDisabled("%s", stage == SpeechRecognizer::Listening ? "Listening: speak now."
-                                  : stage != SpeechRecognizer::Idle    ? "Listening..."
+        const SpeechToText::Stage stage = session_->voice.Now();
+        ImGui::TextDisabled("%s", stage == SpeechToText::Listening ? "Listening: speak now."
+                                  : stage == SpeechToText::Working ? "Writing what you said..."
+                                  : stage != SpeechToText::Idle    ? "Listening..."
                                   : stopping_ ? "Stopping: a running tool finishes first (at most a few seconds)."
                                   : control_  ? "The agent is working the computer. Move the mouse or press a key "
                                                 "to take it back."
@@ -842,10 +850,10 @@ private:
      */
     void DrawSpeak(const ImVec2& size) {
         static const char* const kStages[] = {"Wait...", "Speak now", "Hearing...", "Writing..."};
-        const SpeechRecognizer::Stage stage = session_->voice.Now();
-        const bool        on    = listening_ || stage != SpeechRecognizer::Idle;
+        const SpeechToText::Stage stage = session_->voice.Now();
+        const bool        on    = listening_ || stage != SpeechToText::Idle;
         const std::string label = std::string(on ? kStages[stage] : "Speak") + "###speak";
-        const bool        lit   = stage == SpeechRecognizer::Listening;
+        const bool        lit   = stage == SpeechToText::Listening;
         if (lit) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.25f, 1.0f));
         }
@@ -864,9 +872,12 @@ private:
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::SetTooltip("%s", listening_ ? "Click to stop listening."
                                     : control_ ? "Agent control is using the microphone."
-                                               : "Say your message: it is written in the box. Windows' dictation,\n"
-                                                 "which needs Online speech recognition on (Settings > Privacy &\n"
-                                                 "security > Speech): what you say goes to Microsoft.");
+                                    : Settings().speech_engine == "windows"
+                                        ? "Say your message: it is written in the box. Windows' dictation,\n"
+                                          "which needs Online speech recognition on (Settings > Privacy &\n"
+                                          "security > Speech): what you say goes to Microsoft."
+                                        : "Say your message: it is written in the box once you stop. whisper\n"
+                                          "makes out the words on this computer: nothing you say leaves it.");
         }
     }
 };

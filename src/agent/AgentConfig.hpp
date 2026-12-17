@@ -93,6 +93,14 @@ struct ChatAgentConfig {
      * qwen3-vl:8b-instruct (better aim, twice as slow), gemma4:12b.
      */
     static constexpr const char* kControlModel = "qwen3-vl:4b-instruct";
+    /*
+     * What makes out the user's words for Speak and Agent control (speech/SpeechToText.hpp): "whisper", on this
+     * computer with its model file (AgentFileDependency::SpeechModel), or "windows", Windows' online dictation.
+     *
+     * WARNING: not "windows" by default: Microsoft documents its dictation for packaged apps only, and on one
+     * computer it failed on every phrase (Unknown) in this unpackaged program.
+     */
+    static constexpr const char* kSpeechEngine = "whisper";
 
     /*
      * Sizes, in tokens (about 3/4 of a word each).
@@ -190,6 +198,10 @@ struct ChatAgentConfig {
     std::string embed_model          = kEmbedModel;
     int         embed_num_ctx        = kEmbedNumCtx.value;
     std::string control_model        = kControlModel;
+    std::string speech_engine        = kSpeechEngine;
+    std::string speech_model         = fileSystem.RelativePathToOSPath(AgentFileDependency::SpeechModel).u8string();
+    std::string speech_vad_model     = fileSystem.RelativePathToOSPath(AgentFileDependency::SpeechVadModel).u8string();
+    std::string speech_language;     // empty: Windows' language
     int         max_tool_rounds      = kMaxToolRounds.value;
     unsigned    code_timeout_ms      = kCodeTimeoutMs.value;
     int         autonomous_max_steps = kAutonomousMaxSteps.value;
@@ -506,6 +518,21 @@ struct ChatAgentConfig {
                "# Its whole system prompt: how to work the screen.\n"
                "control_prompt_file = " << AgentFileDependency::ControlPromptFile << "\n"
                "\n"
+               "# --- Speech (Speak, and a goal or answer said to Agent control) ---\n"
+               "# whisper: the words are made out on this computer, with the model below; nothing said leaves it.\n"
+               "# windows: Windows' dictation, online (what is said goes to Microsoft), which needs Settings > Privacy &\n"
+               "# security > Speech > Online speech recognition on, and is documented for packaged apps only.\n"
+               "speech_engine = " << d.speech_engine << "\n"
+               "# whisper's model (https://huggingface.co/ggerganov/whisper.cpp): ggml-small-q5_1.bin makes out\n"
+               "# Portuguese and English well in a few seconds; ggml-base-q5_1.bin is faster and makes more mistakes.\n"
+               "speech_model = ..\\" << AgentFileDependency::SpeechModel << "\n"
+               "# whisper's voice detector (https://huggingface.co/ggml-org/whisper-vad): a phrase it finds no speech in\n"
+               "# is not written. Leave empty for none: whisper then writes a word, such as \"e\", for a cough or a door.\n"
+               "speech_vad_model = ..\\" << AgentFileDependency::SpeechVadModel << "\n"
+               "# Empty: Windows' language. whisper: pt, en, es... or auto (finds it out; short phrases can be taken for\n"
+               "# another language). windows: a tag with its speech pack, such as pt-BR.\n"
+               "speech_language = " << d.speech_language << "\n"
+               "\n"
                "# --- Folders and files ---\n"
                "scripts_dir = ..\\" << AgentFileDependency::ScriptsDir << "\n"
                "knowledge_dir = ..\\" << AgentFileDependency::KnowledgeDir << "\n"
@@ -794,6 +821,17 @@ private:
             embed_model = value;
         } else if (key == "control_model") {
             control_model = value;
+        } else if (key == "speech_engine") {
+            if (value != "whisper" && value != "windows") {
+                return "'" + value + "' is not a speech engine: whisper or windows";
+            }
+            speech_engine = value;
+        } else if (key == "speech_model") {
+            speech_model = Resolve(dir, value).u8string();
+        } else if (key == "speech_vad_model") {
+            speech_vad_model = value.empty() ? std::string() : Resolve(dir, value).u8string();
+        } else if (key == "speech_language") {
+            speech_language = value;
         } else if (key == "num_ctx") {
             return SetNumber(value, kNumCtx, num_ctx);
         } else if (key == "num_predict") {

@@ -1,20 +1,23 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
 #include "agent/AgentHarness.hpp"
 #include "agent/AgentToolDescriptions.hpp"
-#include "sys/SysSpeechRecognizer.hpp"
+#include "speech/SpeechToText.hpp"
 
 /*
  * AgentVoiceBridge - the user's voice to the model, for those who cannot use the keyboard or find it hard: what
  * they say becomes their message (Hear), and the model can ask them something and hear the answer (the listen
- * tool).
+ * tool). The words come from a speech engine behind SpeechToText (src/speech/): whisper on this computer, or
+ * Windows' dictation, as the settings say (Use).
  *
- *   AgentVoiceBridge voice;                  // Windows' speech language
- *   voice.Init();                            // at start up: false, and Error says why, when there is no dictation
+ *   AgentVoiceBridge voice;                  // whisper with no model until Use
+ *   voice.Use(settings);                     // the engine, its model and language (SpeechToText::Settings)
  *   const std::string said = voice.Hear();   // on a worker thread: blocks while they talk
  *   if (!said.empty()) agent.Ask(said);
  *
@@ -26,8 +29,6 @@
  *
  * WARNING: whatever the microphone hears is taken as the user's words, a television or someone else in the room
  * included. Register listen only when the user wants the model to turn the microphone on by itself.
- *
- * Needs runtimeobject and ole32 at link time, and Windows' "Online speech recognition" on (see SpeechRecognizer).
  */
 class AgentVoiceBridge {
 public:
@@ -35,29 +36,49 @@ public:
     using Show       = std::function<void(const std::string&)>;
 
     /*
-     * `language`: a tag as SpeechRecognizer takes it, empty for Windows' speech language. `wait_ms`: how long the
-     * user has to start talking. `pause_ms`: the silence that ends what they say; longer for a user who speaks
-     * slowly or stops to think.
+     * `wait_ms`: how long the user has to start talking. `pause_ms`: the silence that ends what they say; longer
+     * for a user who speaks slowly or stops to think.
      */
-    explicit AgentVoiceBridge(const std::string& language = "", uint32_t wait_ms = 10000, uint32_t pause_ms = 2000)
-        : speech_(language), wait_ms_(wait_ms), pause_ms_(pause_ms) {}
-
-    // Prepares dictation ahead (SpeechRecognizer::Init): Hear does it when needed.
-    bool Init() { return speech_.Init(); }
+    explicit AgentVoiceBridge(uint32_t wait_ms = 10000, uint32_t pause_ms = 2000)
+        : speech_(SpeechToText::Make(settings_)), wait_ms_(wait_ms), pause_ms_(pause_ms) {}
 
     /*
-     * All the user says, phrase after phrase, until they stop for pause_ms: their message, for Ask(). Empty when
-     * they said nothing in wait_ms, when it failed (Error says why), or when Cancel came first; after a Cancel in
-     * the middle, what they said before it.
-     *
-     * NOTE: SpeechRecognizer ends a phrase at each short pause; listening again at once, for pause_ms, keeps a
-     * slow speaker's message whole.
+     * The engine Hear uses from now on: at start up and when the settings change; the same settings again keep
+     * the engine, and its loaded model. Safe from any thread: a Hear in progress goes on with the engine it has.
+     */
+    void Use(const SpeechToText::Settings& settings) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (settings.engine != settings_.engine || settings.model != settings_.model ||
+            settings.vad_model != settings_.vad_model || settings.language != settings_.language) {
+            settings_ = settings;
+            speech_   = SpeechToText::Make(settings_);
+        }
+    }
+
+    // Prepares the engine ahead (SpeechToText::Init): Hear does it when needed.
+    bool Init() {
+        const std::shared_ptr<SpeechToText> speech = Current();
+        const bool                          ready  = speech->Init();
+        std::lock_guard<std::mutex>         lock(mu_);
+        error_ = speech->Error();
+        return ready;
+    }
+
+    /*
+     * All the user says, until they stop for pause_ms: their message, for Ask(). Empty when they said nothing in
+     * wait_ms, when it failed (Error says why), or when Cancel came first; with Windows' dictation, what it made
+     * out before a Cancel or a failure.
      */
     std::string Hear() {
-        std::string said = speech_.Listen(wait_ms_);
-        for (std::string more; !said.empty() && !(more = speech_.Listen(pause_ms_)).empty();) {
-            said += " " + more;
+        const std::shared_ptr<SpeechToText> speech = Current();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            hearing_ = speech;
         }
+        const std::string           said = speech->Listen(wait_ms_, pause_ms_);
+        std::lock_guard<std::mutex> lock(mu_);
+        hearing_.reset();
+        error_ = speech->Error();
         return said;
     }
 
@@ -79,18 +100,42 @@ public:
     }
 
     // Stops Hear, or the listen tool, in progress. Safe from any thread.
-    void Cancel() { speech_.Cancel(); }
+    void Cancel() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (hearing_) {
+            hearing_->Cancel();
+        }
+    }
 
     // What the microphone side is doing, for the front end to show; safe from any thread.
-    SpeechRecognizer::Stage Now() const { return speech_.Now(); }
+    SpeechToText::Stage Now() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return hearing_ ? hearing_->Now() : SpeechToText::Idle;
+    }
 
     // Why the last Init or Hear got no text, for the user to read; empty when it worked or they said nothing.
-    const std::string& Error() const { return speech_.Error(); }
+    std::string Error() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return error_;
+    }
 
 private:
-    SpeechRecognizer speech_;
-    uint32_t         wait_ms_;
-    uint32_t         pause_ms_;
+    /*
+     * WARNING: guarded by `mu_`. A Hear holds its own reference to the engine (hearing_ too, for Cancel and Now),
+     * so Use can replace speech_ while it listens.
+     */
+    mutable std::mutex            mu_;
+    SpeechToText::Settings        settings_;
+    std::shared_ptr<SpeechToText> speech_;   // what the next Hear uses
+    std::shared_ptr<SpeechToText> hearing_;  // what the Hear in progress uses, if one is
+    std::string                   error_;
+    uint32_t                      wait_ms_;
+    uint32_t                      pause_ms_;
+
+    std::shared_ptr<SpeechToText> Current() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return speech_;
+    }
 
     ToolResult Listen(const json& args, const Show& show) {
         const auto question = args.find("question");
@@ -100,9 +145,10 @@ private:
         if (show) {
             show(question->get<std::string>());
         }
-        const std::string said = Hear();
-        return !said.empty()      ? "The user said: \"" + said + "\""
-               : Error().empty() ? "The user said nothing in " + std::to_string(wait_ms_ / 1000) + " seconds."
-                                 : "Could not listen: " + Error();
+        const std::string said  = Hear();
+        const std::string error = Error();
+        return !said.empty()   ? "The user said: \"" + said + "\""
+               : error.empty() ? "The user said nothing in " + std::to_string(wait_ms_ / 1000) + " seconds."
+                               : "Could not listen: " + error;
     }
 };
