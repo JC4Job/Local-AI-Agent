@@ -130,47 +130,57 @@ public:
      * said nothing in that time, when Cancel stopped it, or when it failed: Error() then says why.
      *
      * NOTE: the microphone is on only inside Listen (Windows shows its icon by the clock meanwhile).
+     *
+     * NOTE: a recognizer that has listened can later end every Listen at once with Unknown, while a new one
+     * listens (seen after an Agent control run, the first phrase of the program heard fine): Unknown drops it, and
+     * Listen listens once more with a new one before it gives up.
      */
     std::string Listen(uint32_t wait_ms = 10000) {
         cancel_ = false;
-        if (!recognizer_ && !Init()) {
-            return {};
+        for (bool first = true;; first = false) {
+            if (!recognizer_ && !Init()) {
+                return {};
+            }
+            error_.clear();
+            Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognizerTimeouts> timeouts;
+            if (SUCCEEDED(recognizer_->get_Timeouts(&timeouts))) {
+                timeouts->put_InitialSilenceTimeout(Ms(wait_ms));
+            }
+            Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognizer2> state;
+            recognizer_.As(&state);  // NOTE: for Now only; without it the stage stays Idle
+            Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IAsyncOperation<
+                ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResult*>>
+                                                                                              listening;
+            Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognitionResult> result;
+            HRESULT hr = recognizer_->RecognizeAsync(&listening);
+            if (SUCCEEDED(hr) && SUCCEEDED(hr = Wait(listening.Get(), state.Get()))) {
+                hr = listening->GetResults(&result);
+            }
+            stage_ = Idle;
+            if (hr == E_ABORT || cancel_) {
+                return {};  // Cancel, also one that came as the phrase ended
+            }
+            ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus status;
+            ABI::Windows::Media::SpeechRecognition::SpeechRecognitionConfidence   confidence;
+            HSTRING                                                               text = nullptr;
+            if (FAILED(hr) || FAILED(hr = result->get_Status(&status)) ||
+                FAILED(hr = result->get_Confidence(&confidence)) || FAILED(hr = result->get_Text(&text))) {
+                Fail(hr);
+                return {};
+            }
+            std::string said = Utf8(text);
+            if (first && status == ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Unknown) {
+                Shutdown();  // stale: the next round makes a new one
+                continue;
+            }
+            const bool heard = status == ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Success &&
+                               confidence != ABI::Windows::Media::SpeechRecognition::SpeechRecognitionConfidence_Rejected &&
+                               !said.empty();
+            error_ = status == ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Success && !heard
+                         ? "Windows heard sound but could not make out the words: say it again, nearer the microphone."
+                         : Explain(status);
+            return heard ? said : std::string();
         }
-        error_.clear();
-        Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognizerTimeouts> timeouts;
-        if (SUCCEEDED(recognizer_->get_Timeouts(&timeouts))) {
-            timeouts->put_InitialSilenceTimeout(Ms(wait_ms));
-        }
-        Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognizer2> state;
-        recognizer_.As(&state);  // NOTE: for Now only; without it the stage stays Idle
-        Microsoft::WRL::ComPtr<
-            ABI::Windows::Foundation::IAsyncOperation<ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResult*>>
-                                                                                          listening;
-        Microsoft::WRL::ComPtr<ABI::Windows::Media::SpeechRecognition::ISpeechRecognitionResult> result;
-        HRESULT hr = recognizer_->RecognizeAsync(&listening);
-        if (SUCCEEDED(hr) && SUCCEEDED(hr = Wait(listening.Get(), state.Get()))) {
-            hr = listening->GetResults(&result);
-        }
-        stage_ = Idle;
-        if (hr == E_ABORT || cancel_) {
-            return {};  // Cancel, also one that came as the phrase ended
-        }
-        ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus status;
-        ABI::Windows::Media::SpeechRecognition::SpeechRecognitionConfidence   confidence;
-        HSTRING                                                               text = nullptr;
-        if (FAILED(hr) || FAILED(hr = result->get_Status(&status)) || FAILED(hr = result->get_Confidence(&confidence)) ||
-            FAILED(hr = result->get_Text(&text))) {
-            Fail(hr);
-            return {};
-        }
-        std::string said  = Utf8(text);
-        const bool  heard = status == ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Success &&
-                           confidence != ABI::Windows::Media::SpeechRecognition::SpeechRecognitionConfidence_Rejected &&
-                           !said.empty();
-        error_ = status == ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Success && !heard
-                     ? "Windows heard sound but could not make out the words: say it again, nearer the microphone."
-                     : Explain(status);
-        return heard ? said : std::string();
     }
 
     /*
@@ -242,7 +252,13 @@ private:
         return status == AsyncStatus::Canceled || FAILED(info->get_ErrorCode(&hr)) ? E_ABORT : hr;
     }
 
-    // Why a finished recognition gave no text, in words the person can act on; empty when that is no fault.
+    /*
+     * Why a finished recognition gave no text, in words the person can act on; empty when that is no fault.
+     *
+     * NOTE: Windows gives no reason with Unknown. It came at once in a program opened before "Online speech
+     * recognition" was turned on, and from a recognizer that had listened before; a new recognizer listened. Listen
+     * tries a new one first, so Unknown here is the second in a row.
+     */
     std::string Explain(ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus status) const {
         switch (status) {
             case ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Success:
@@ -259,8 +275,8 @@ private:
             case ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_MicrophoneUnavailable:
                 return "No microphone is available: plug one in, or turn it on in Settings > System > Sound.";
             case ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Unknown:
-                return "Windows' dictation failed without saying why. If Online speech recognition was turned on "
-                       "after this program started, close the program and open it again; otherwise try again.";
+                return "Windows' dictation failed twice without saying why: try again. If it keeps failing, check "
+                       "the internet connection, then close this program and open it again.";
             default:
                 return "Windows could not make out speech (status " + std::to_string(static_cast<int>(status)) + ").";
         }
