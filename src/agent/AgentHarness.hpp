@@ -317,6 +317,19 @@ private:
      */
     static constexpr size_t         kTokensPerPicture       = 1500;
     static constexpr size_t         kKeepPictures           = 2;  // see ForgetOldPictures: the screen before and after
+    // A tool call Ollama could not read: how often the model is asked again, and what it is told (see SendChat).
+    static constexpr int            kToolCallRetries        = 2;
+    static constexpr const char*    kToolCallFormat =
+        "Your last reply called a tool, but the call was not valid JSON, so it was not run. Call it again, as "
+        "valid JSON: {\"name\": \"<tool>\", \"arguments\": {\"<parameter>\": <value>}}. Give every value under its "
+        "parameter's name in double quotes: {\"x\": 500, \"y\": 300}, never {500, 300}.";
+
+    // Go's JSON errors, as Ollama passes them on when the tool call in the model's reply does not parse.
+    static bool BrokenToolCall(const std::string& error) {
+        return error.find("invalid character") != std::string::npos ||
+               error.find("unexpected end of JSON input") != std::string::npos ||
+               error.find("cannot unmarshal") != std::string::npos;
+    }
 
     /*
      * Runs the calls in order. True when one of them was a tool registered with ends_prompt: its result is in
@@ -664,6 +677,30 @@ private:
                    "(check with `ollama show " + model_ + "`).", true);
             tools_supported_ = false;
             response = StreamChat(false);
+        }
+
+        /*
+         * The model's tool call was not valid JSON: asked again, kToolCallRetries times at most, with the format
+         * spelled out in a note that only that call sees.
+         *
+         * NOTE: Ollama reads the call out of the reply itself (the model's PARSER, as qwen3-vl's), and when it does
+         * not parse, Ollama sends only Go's error, "invalid character '9' looking for beginning of object key
+         * string", and not the reply: a vision model writes a point as {900, 40}. A small model at temperature 1
+         * does it now and then, and writes the call right when asked again.
+         */
+        for (int tries = 1; send_tools && tools_supported_ && !cancel_.Cancelled() &&
+                            BrokenToolCall(error = response.value("error", std::string()));
+             ++tries) {
+            if (tries > kToolCallRetries) {
+                response["error"] = "the model wrote a tool call that was not valid JSON, " + std::to_string(tries) +
+                                    " times in a row (Ollama: " + error + "). A larger model writes them more "
+                                    "reliably.";
+                break;
+            }
+            Notify("[Harness] Ollama could not read the model's tool call (" + error + "); asking it again.", true);
+            messages_.push_back({{"role", "system"}, {"content", kToolCallFormat}});
+            response = StreamChat(true);
+            messages_.erase(messages_.size() - 1);
         }
 
         const std::string done_reason = response.value("done_reason", std::string());
