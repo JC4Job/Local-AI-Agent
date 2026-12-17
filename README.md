@@ -10,7 +10,7 @@ The default assistant is **Sof_IA** (Sofia). The desktop interface also supports
 
 In the desktop interface, each agent also has a simulated **body**: seven hormones react to how its work goes, settle over time, and add up to one of six life states. The state adjusts the tone note and sampling temperature of the agent's next model request, and a **3D avatar** beside the conversation plays an animation for that state.
 
-The application implements its own tool-calling harness, retrieval index, execution layer, screen capture and input layer, speech input, endocrine simulation, animation system, 3D renderer, and GUI integration. Model inference runs in Ollama; dictation uses Windows' own speech recognition; PDF extraction and web search use Python helpers.
+The application implements its own tool-calling harness, retrieval index, execution layer, screen capture and input layer, speech input, endocrine simulation, animation system, 3D renderer, and GUI integration. Model inference runs in Ollama; speech is turned into text on this computer by [whisper.cpp](https://github.com/ggml-org/whisper.cpp), or by Windows' online dictation if you choose it; PDF extraction and web search use Python helpers.
 
 ## Contents
 
@@ -39,7 +39,7 @@ The application implements its own tool-calling harness, retrieval index, execut
 - **Multiple agent tabs:** independent conversations and worker threads, with persistent agent definitions.
 - **Autonomous tasks:** work through a goal over several steps, with completion, repetition, failure, and step-limit checks.
 - **Agent control:** in the desktop window, a vision model works the computer's screen on a goal. It takes screenshots, moves the mouse, clicks, drags, scrolls, types text, and presses keys. It can ask you a question aloud and hear your answer. Moving the mouse or pressing a key takes the computer back.
-- **Voice input:** Windows dictation writes what you say into the message box, and can send it as soon as you stop talking. A goal for Agent control can be spoken too.
+- **Voice input:** what you say is written into the message box, and can be sent as soon as you stop talking. A goal for Agent control can be spoken too. whisper.cpp makes out the words on this computer, so nothing you say leaves it and no internet is needed.
 - **Document retrieval:** BM25 keyword search combined with embedding similarity using reciprocal rank fusion.
 - **Incremental indexing:** reuse unchanged passages and embeddings, with a persistent binary index and resumable embedding generation.
 - **PDF ingestion:** extract text into JSON; optional Portuguese/English OCR.
@@ -60,8 +60,8 @@ The application implements its own tool-calling harness, retrieval index, execut
 | Chat model with tool support | Required for document search, web search, file creation, and execution. The committed settings select `llama3.2`. |
 | `bge-m3` | Embedding model selected by the committed configuration. Optional when using keyword-only retrieval. |
 | Model with vision and tool support | Required only for **Control** (Agent control). The committed settings select `qwen3-vl:4b-instruct` (`control_model`). |
-| Microphone, and Windows **Online speech recognition** turned on | Required only for **Speak** and for Agent control's `listen` tool. Windows performs dictation online, so what you say is sent to Microsoft. Turn it on in *Settings > Privacy & security > Speech*. The application never changes this setting. |
-| Windows speech language | Dictation uses Windows' speech language (*Settings > Time & language > Speech*). The language needs its speech recognizer installed. |
+| Microphone, and a CPU with AVX2 | Required only for **Speak** and for Agent control's `listen` tool. whisper.cpp is built for AVX2, FMA, and F16C: Intel from 2013 (Haswell) and AMD from 2017 (Zen) on. Its two model files ship in `data\whisper\`. |
+| Windows **Online speech recognition**, and Windows' speech language | Only with `speech_engine = windows`. Windows performs that dictation online, so what you say is sent to Microsoft. Turn it on in *Settings > Privacy & security > Speech*; the language needs its speech recognizer (*Settings > Time & language > Speech*). The application never changes these settings. |
 | Python 3, available as `python` on `PATH` | Web search, PDF ingestion, Python execution, and Python syntax checks. Native document retrieval itself runs in C++. |
 | [PyMuPDF](https://pymupdf.readthedocs.io/) | Required by `scripts/reader.py` for PDF extraction. |
 | Tesseract with `por` and `eng` language data | Required only for `reader.py --ocr`. |
@@ -77,7 +77,7 @@ Memory and inference speed depend on the model, quantization, context window, an
 - [nlohmann/json](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-nlohmann-json) headers in the compiler's include path.
 - Git to clone the repository.
 
-Dear ImGui is included in [`third_party/imgui`](third_party/imgui). The build links Windows system libraries and statically links the GCC runtime; it does not bundle Ollama, models, Python, PyMuPDF, or Tesseract. The GUI also links `windowscodecs` (WIC, which encodes screenshots as PNG), `runtimeobject` (WinRT, for speech recognition), and `ole32`. All three come with MSYS2's UCRT64 GCC.
+Dear ImGui and whisper.cpp are included in [`third_party/`](third_party). The build links Windows system libraries and statically links the GCC runtime; it does not bundle Ollama, its models, Python, PyMuPDF, or Tesseract. The GUI also links `windowscodecs` (WIC, which encodes screenshots as PNG), `runtimeobject` and `ole32` (WinRT, for screenshots and Windows dictation), and `winmm` (the microphone). All four come with MSYS2's UCRT64 GCC.
 
 ## Build and first run
 
@@ -168,7 +168,7 @@ A clean first build avoids reusing the object files currently tracked under `bui
 | `bin/endocrine_sim.exe` | Console simulator for tuning the hormones without Ollama or the window. Not packaged. |
 | `bin/avatar_render.exe` | Renders an agent's avatar to a `.bmp`, or lists its model's parts, without the window. Not packaged. |
 
-`build.ps1` compiles Dear ImGui objects into `build/` and reuses them when their `.cpp` timestamps have not changed. Use `-Clean` after changing vendored headers or switching toolchains.
+`build.ps1` compiles Dear ImGui into `build/` and whisper.cpp into `build/whisper/`, and reuses each object until its source file changes. whisper.cpp compiles several files at a time; the first build takes a few minutes. Use `-Clean` after changing vendored headers or switching toolchains.
 
 ### 6. Prepare folders, warm up models, and launch
 
@@ -295,22 +295,22 @@ Agent control uses a different set: the screen tools, `listen`, and `finish`, wi
 
 ## Voice input and Agent control
 
-These two features are only in the desktop window. They are for people who cannot use a mouse and keyboard, or find them hard to use. Both run on Windows APIs and need nothing beyond Windows, Ollama, and the models.
+These two features are only in the desktop window. They are for people who cannot use a mouse and keyboard, or find them hard to use. They need nothing beyond Windows, Ollama, the models, and the speech model files the package ships.
 
 ### Speak: dictation into the message box
 
 **Speak** turns on the microphone. What you say is written into the message box, where you can correct it before sending.
 
-1. Click **Speak**. The button shows **Wait...** while Windows prepares, then **Speak now** in green: start talking.
-2. While you talk it shows **Hearing...**, then **Writing...** while Windows turns the words into text.
-3. Listening ends after 2 seconds of silence. Short pauses between phrases do not end it, so a slow speaker's message stays whole. If you say nothing for 10 seconds, it stops with no text.
+1. Click **Speak**. The button shows **Wait...** while the speech model loads (the first time) and the room's noise level is measured, then **Speak now** in green: start talking.
+2. While you talk it shows **Hearing...**. After you stop, it shows **Writing...** while whisper turns the words into text: a few seconds on a laptop CPU, about as long as you spoke.
+3. Listening ends after 2 seconds of quiet, so a slow speaker's message stays whole. If you say nothing for 10 seconds, it stops with no text.
 4. The text is added to the box. With **Send what I say** checked, it is sent at once as a chat message. That does not happen while the agent is working.
 
 Clicking the button while it listens stops listening. Speak runs on its own thread, so you can dictate your next message while the agent works. The tab has one microphone: Speak is disabled during an Agent control run, whose `listen` tool uses it.
 
-Dictation is free text in Windows' speech language, punctuated by Windows. When it fails, the reason appears in the conversation as an error starting with `Speak:`. See [Troubleshooting](#troubleshooting).
+Speech is written as punctuated text in Windows' language, or the one `speech_language` names. A phrase starts when the sound rises 10 dB over the room's level, so a noisy office still works. A voice detector then checks that it holds speech, so a cough or a door slam writes nothing. When it fails, the reason appears in the conversation as an error starting with `Speak:`. If Speak does not work, see [Speak: quick checks](#speak-quick-checks).
 
-**Privacy:** Windows performs this dictation online. Audio goes to Microsoft, and Windows refuses dictation until **Online speech recognition** is on in *Settings > Privacy & security > Speech*. The application does not turn that on. Whatever the microphone hears is taken as your words, including a television or another person in the room.
+**Privacy:** with whisper, the default, audio stays on this computer and is never stored. With `speech_engine = windows`, Windows performs the dictation online: audio goes to Microsoft, and Windows refuses dictation until **Online speech recognition** is on in *Settings > Privacy & security > Speech*. The application does not turn that on. Either way, whatever the microphone hears is taken as your words, including a television or another person nearby.
 
 ### Agent control
 
@@ -932,6 +932,10 @@ These are the **committed `settings.txt` values**, before any overrides:
 | `code_timeout_ms` | `10000` | Execution/search subprocess timeout in milliseconds. Does not govern chat or embedding HTTP timeouts. |
 | `autonomous_max_steps` | `10` | Maximum work steps per autonomous task or Agent control run. |
 | `control_model` | `qwen3-vl:4b-instruct` | Agent control's model; needs Ollama's `vision` and `tools` capabilities. Also the built-in/recovery default. Shown in GUI Settings as **Agent control model**. |
+| `speech_engine` | `whisper` | What turns speech into text for Speak and `listen`: `whisper` on this computer, or `windows` for Windows' online dictation. Also the built-in/recovery default. |
+| `speech_model` | `..\data\whisper\ggml-small-q5_1.bin` | whisper's model. `ggml-base-q5_1.bin` from [huggingface.co/ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) is about 3× faster and makes more mistakes. |
+| `speech_vad_model` | `..\data\whisper\ggml-silero-v6.2.0.bin` | whisper's voice detector: a phrase with no speech in it is not written. Empty for none, and then a cough can come out as a word. |
+| `speech_language` | empty | Windows' language. For whisper: `pt`, `en`, `es`, and so on, or `auto` to detect it; for `windows`: a tag such as `pt-BR`. |
 | `kb_max_passages` | `6` | Maximum retrieved passages. |
 | `kb_max_result_chars` | `4000` | Native retrieval text budget. |
 | `web_sources` | `duckduckgo, bing, wikipedia` | Search source order. |
@@ -1022,7 +1026,9 @@ flowchart TD
     GUI -->|Speak| Voice
     Screen --> Capture[ScreenCapturer and Img]
     Screen --> Input[CursorCoordinator, ClickHandler, KeyboardHandler]
-    Voice --> Speech[SpeechRecognizer]
+    Voice --> Speech[SpeechToText]
+    Speech --> Whisper[WhisperSpeech: Microphone, Silero VAD, whisper.cpp]
+    Speech --> WinDictation[WindowsSpeech]
 ```
 
 A chat request enters `ChatAgent::Ask()`, which chooses tool visibility and initializes request state. `AgentHarness::ProcessPrompt()` sends messages and schemas to Ollama, dispatches returned tool calls sequentially, appends tool results, and asks the model to continue. It ends on a final reply, cancellation, a terminal tool, a failure, or the tool-round limit.
@@ -1039,11 +1045,11 @@ Agent control has three layers: the system, a bridge to the model, and the run.
   - DXGI Desktop Duplication captures a monitor.
   - WIC encodes the picture as PNG.
   - `SendInput` moves the mouse, clicks, and sends keys.
-  - The WinRT `SpeechRecognizer` takes dictation.
-- **Bridges** (`AgentScreenBridge`, `AgentVoiceBridge`). Each turns a system layer into tools that it registers on anything with `RegisterTool`, a `ChatAgent` or an `AgentHarness`. A tool returns `AgentHarness::ToolResult`, which carries text and base64 pictures; the harness sends the pictures in the message's `images` field.
+- **Speech** (`src/speech/`). The program sees only the `SpeechToText` interface. Behind it, `WhisperSpeech` records a phrase through Windows' wave input, checks it for speech with the Silero voice detector, and transcribes it with whisper.cpp. `WindowsSpeech` uses Windows' WinRT dictation. The folder compiles as one object of its own, so no whisper or WinRT header reaches the rest of the program.
+- **Bridges** (`AgentScreenBridge`, `AgentVoiceBridge`). Each turns a system layer, or the speech interface, into tools that it registers on anything with `RegisterTool`, a `ChatAgent` or an `AgentHarness`. A tool returns `AgentHarness::ToolResult`, which carries text and base64 pictures; the harness sends the pictures in the message's `images` field.
 - **The run** (`AgentControl`). It is an `AutonomousAgent` whose model, prompt, and tools are replaced, and every tool call goes through it. It minimizes the GUI window around the run, restores the window for `listen`, records each action in the task log, and cancels the run when the screen bridge reports that the user took over.
 
-`AgentTab` owns one `AgentVoiceBridge` per tab, shared by **Speak** and Agent control's `listen`, and one `AgentControl`. Speak listens on a separate listener thread. Agent control runs on the tab's worker, like a task.
+`AgentTab` owns one `AgentVoiceBridge` per tab, shared by **Speak** and Agent control's `listen`, and one `AgentControl`. Speak listens on a separate listener thread. Agent control runs on the tab's worker, like a task. Each tab's bridge has its own speech engine, made from the settings by `AgentVoiceBridge::Use`. The whisper model is loaded once and shared by every tab; each tab has its own whisper state, so tabs can transcribe at the same time.
 
 ## Code reference
 
@@ -1058,7 +1064,7 @@ The links below point to implementation files. Public interfaces are listed sepa
 | [`src/tools/restore_config.cpp`](src/tools/restore_config.cpp) | `main`, `Restore`, `AskToGoOn` | Back up configuration and restore defaults. |
 | [`src/tools/endocrine_sim.cpp`](src/tools/endocrine_sim.cpp) | `main`, `PrototypeScenarios`, `GoodChat`, `Task`, `Wait`, `ReadsBack` | Replay hormone scenarios and a paced session, and verify the life-file round trip. |
 | [`src/tools/avatar_render.cpp`](src/tools/avatar_render.cpp) | `main`, `WriteBMP` | Load an avatar and render frames offscreen to a `.bmp`, or list the model's parts. |
-| [`build.ps1`](build.ps1) | `-Clean` | Compile cached ImGui objects and build all five executables. The GUI links `windowscodecs`, `runtimeobject`, and `ole32` for Agent control and Speak. |
+| [`build.ps1`](build.ps1) | `-Clean`; internal `Invoke-Compile` | Compile cached ImGui and whisper.cpp objects (whisper.cpp in parallel, in `build/whisper/`), compile `src/speech/` as `build/speech.o`, and build all five executables. The GUI links `windowscodecs`, `runtimeobject`, `ole32`, and `winmm` for Agent control and Speak. |
 | [`run.ps1`](run.ps1) | `-KeepAlive` | Read effective default-agent model settings and warm up Ollama. |
 | [`package.ps1`](package.ps1) | `-NoData`, `-Zip` | Rebuild and assemble a relocatable distribution. |
 
@@ -1125,14 +1131,21 @@ System layer: no model or agent types, usable on their own.
 | [`SysCursorCoordinator.hpp` — `CursorCoordinator`](src/sys/SysCursorCoordinator.hpp) | `NormalizedToPixel`, `PixelToNormalized`, `Position`, `MoveTo`, `MoveSmooth`, `SetMonitorRect` | Map the model's 0–1000 positions to virtual-desktop pixels and back, and move the pointer. |
 | [`SysClickHandler.hpp` — `ClickHandler`](src/sys/SysClickHandler.hpp) | `Click`, `Drag`, `Scroll`, `Button` | Mouse buttons and wheel through `SendInput`. Each action moves the pointer first. |
 | [`SysKeyboardHandler.hpp` — `KeyboardHandler`](src/sys/SysKeyboardHandler.hpp) | `Type`, `Press`, `Parse`, `KeyCode`, `Receiver` | Type UTF-8 text as Unicode characters, independent of the keyboard layout, and press named keys and combinations. `Receiver` names the foreground window. |
-| [`SysSpeechRecognizer.hpp` — `SpeechRecognizer`](src/sys/SysSpeechRecognizer.hpp) | `Init`, `Listen`, `Cancel`, `Now`, `Stage`, `Error`, `Language`, `Shutdown` | Windows dictation (`Windows.Media.SpeechRecognition`) through the WinRT ABI: one phrase per `Listen`. `Now` reports the stage for the UI, and `Error` gives a readable reason for failures. Works on any thread. |
+Speech (`src/speech/`, compiled on its own from [`SpeechToText.cpp`](src/speech/SpeechToText.cpp); the rest of the program includes only `SpeechToText.hpp`):
+
+| File / type | Main symbols | Responsibility |
+| --- | --- | --- |
+| [`SpeechToText.hpp` — `SpeechToText`](src/speech/SpeechToText.hpp) | `Make`, `Settings`, `Init`, `Listen`, `Cancel`, `Now`, `Stage`, `Error` | The interface: everything said until a pause, as UTF-8 text. `Make` builds the engine that `Settings::engine` names. `Now` reports the stage for the UI, and `Error` gives a readable reason for failures. |
+| [`SpeechWhisper.hpp` — `WhisperSpeech`](src/speech/SpeechWhisper.hpp) | internal `Speech`, `Transcribe`, `Load`, `Read`, `Language` | whisper.cpp on this computer. The model is loaded once per process and shared; each object has its own whisper state and voice detector. Models are read through a C++ stream, so paths with non-ANSI letters work. `Cancel` also stops a transcription. |
+| [`SpeechMicrophone.hpp` — `Microphone`](src/speech/SpeechMicrophone.hpp) | `Record`, `Error`; internal `Add`, `Start` | One phrase at 16 kHz mono through `waveIn`. Speech starts at 80 ms over 10 dB above the room's level, which is measured and then followed. It ends at the caller's pause, keeping 300 ms before and after. |
+| [`SpeechWindows.hpp` — `WindowsSpeech`](src/speech/SpeechWindows.hpp) | internal `Phrase`, `Wait`, `Explain`, `Fail` | Windows dictation (`Windows.Media.SpeechRecognition`) through the WinRT ABI. It joins Windows' phrases until the caller's pause. |
 
 Bridges and the run:
 
 | File / type | Main symbols | Responsibility |
 | --- | --- | --- |
 | [`AgentScreenBridge.hpp` — `AgentScreenBridge`](src/agent/AgentScreenBridge.hpp) | `RegisterTools`, `UserActed`; internal `Look`, `Act`, `Ready`, `Check`, `DpiAware` | The seven screen tools. A thread-local per-monitor DPI awareness keeps clicks on target on scaled displays. The bridge refuses to act before a screenshot or after user input, which `GetLastInputInfo` detects. |
-| [`AgentVoiceBridge.hpp` — `AgentVoiceBridge`](src/agent/AgentVoiceBridge.hpp) | `Init`, `Hear`, `RegisterTools`, `Cancel`, `Now`, `Error` | `Hear` joins phrases until a 2-second pause. The bridge registers the `listen` tool with a `Show` callback that puts the question in front of the user. |
+| [`AgentVoiceBridge.hpp` — `AgentVoiceBridge`](src/agent/AgentVoiceBridge.hpp) | `Use`, `Init`, `Hear`, `RegisterTools`, `Cancel`, `Now`, `Error` | `Hear` takes everything said until a 2-second pause, from the `SpeechToText` engine that `Use` set. `Use` can switch engines while a `Hear` runs. The bridge registers the `listen` tool with a `Show` callback that puts the question in front of the user. |
 | [`AgentControl.hpp` — `AgentControl`](src/agent/AgentControl.hpp) | `Run`, `Cancel`, `SetOwnWindow`, `ApplySettings`, handler setters; internal `Call`, `Hide`, `Show`, `ForControl` | Agent control's run. See [Architecture](#architecture). |
 
 These classes are used only by `agent_gui.exe`. The console has no Speak or Agent control.
@@ -1147,6 +1160,8 @@ These classes are used only by `agent_gui.exe`. The console has no Speak or Agen
 | [`UiCommon.hpp` — `ui`](src/gui/UiCommon.hpp) | `SelectableText::Draw`, `Wrapped`, `Dim`, `Trim`, `ShortPath` | Shared presentation helpers and selectable wrapped text that copies original line breaks. |
 
 The vendored Dear ImGui version is **1.91.8**. This repository adds `ImGui::StyleColorsSofia`, declared in [`imgui.h`](third_party/imgui/imgui.h) and implemented in [`imgui_draw.cpp`](third_party/imgui/imgui_draw.cpp). Preserve that customization when upgrading ImGui. Win32 and DX11 backends and `misc/cpp/imgui_stdlib` are compiled by the build script.
+
+The vendored whisper.cpp version is **1.9.6**, with only the CPU sources ([`third_party/whisper.cpp/VENDORED.txt`](third_party/whisper.cpp/VENDORED.txt) lists them and the two headers added in place of CMake). To upgrade, copy the same files from a newer release and check its CMake files for new sources and defines.
 
 ### Agent body
 
@@ -1191,7 +1206,7 @@ The vendored Dear ImGui version is **1.91.8**. This repository adds `ImGui::Styl
 | Path | Contents |
 | --- | --- |
 | `bin/` | Compiled executables. |
-| `build/` | Cached ImGui objects; generated, although some objects are currently tracked. |
+| `build/` | Cached ImGui objects, whisper.cpp objects (`build/whisper/`), and `speech.o`; generated, although some objects are currently tracked. |
 | `config/` | Shared settings and active prompts. |
 | `config/defaults/` | Factory prompt copies. |
 | `config/machines/` | Generated machine-specific overrides. |
@@ -1201,6 +1216,7 @@ The vendored Dear ImGui version is **1.91.8**. This repository adds `ImGui::Styl
 | `data/rag/` | Persistent retrieval index. |
 | `data/life/` | One life file per agent, `<agent>.txt`, written by the GUI. |
 | `data/avatar/` | One avatar folder per agent, plus the format reference `README.txt`. |
+| `data/whisper/` | Speak's speech model and voice detector. |
 | `workspace/` | Default destination for generated files and execution working directory. |
 | `dist/agent/` | Distribution produced by `package.ps1`. |
 
@@ -1249,7 +1265,7 @@ For changes shared by both front ends, add the registration to `ChatAgent::Regis
 - **Execution languages:** update the interpreter mapping in `CodeExecutor`, tool schema/descriptions, and security checks together.
 - **Hormones, feelings, and life states:** add the enum value at the end, before `Count`, and the matching row in `kHormoneInfo`, `kFeelingInfo`, or `kLifeStateInfo`. A new hormone also needs a column in every `kFeelingInfo` row and a bar color in `HormoneColor`. A new state needs a condition in `Evaluate`, a color in `LifeStateColor`, and a clip in each avatar (or a `default.anim`). Report a new feeling from `ChatAgent` or `AutonomousAgent` with `Feel`. Keys are persisted in life files, so do not rename existing ones. Retune with `endocrine_sim`.
 - **Avatars and motion:** add or change files under `data/avatar/<agent>/`; no rebuild is needed. See [Add an avatar for a new agent](#add-an-avatar-for-a-new-agent).
-- **Screen and voice tools elsewhere:** `AgentScreenBridge::RegisterTools(agent)` and `AgentVoiceBridge::RegisterTools(agent, show)` work on any `ChatAgent` or `AgentHarness`, for example to give the console these tools. Register them before the first request, keep the bridges alive as long as the agent, and register them only when the user wants the agent to use the screen or the microphone. Link `d3d11`, `dxgi`, `windowscodecs`, `ole32`, and `runtimeobject`. The process, or the calling thread, must be per-monitor DPI aware. The screen bridge sets this for its own calls.
+- **Screen and voice tools elsewhere:** `AgentScreenBridge::RegisterTools(agent)` and `AgentVoiceBridge::RegisterTools(agent, show)` work on any `ChatAgent` or `AgentHarness`, for example to give the console these tools. Register them before the first request, keep the bridges alive as long as the agent, and register them only when the user wants the agent to use the screen or the microphone. Link `d3d11`, `dxgi`, `windowscodecs`, `ole32`, `runtimeobject`, and `winmm`, with `build/speech.o` and the whisper objects. The process, or the calling thread, must be per-monitor DPI aware. The screen bridge sets this for its own calls.
 - **Render backends:** implement `RenderBackend`, for example with Vulkan. `RenderSystem` and `CommandList` name no graphics API, and the interface comments give the Vulkan object or command for each operation. Keep rendering on the UI thread.
 
 ## Execution controls and data handling
@@ -1292,7 +1308,7 @@ Data flow depends on configuration:
 - Life files store hormone levels, time per state, and event counts in plain text. They contain no conversation text.
 - Agent control sends pictures of the first monitor to the Ollama endpoint: whatever it shows, including open documents, messages, and notifications. Pictures are kept only in memory, in the conversation, and the two most recent stay in it.
 - What `listen` hears goes to the endpoint as text. Each Agent control step's message repeats the actions done so far with up to 120 bytes of their arguments, including text typed with `type_text`.
-- Speak and `listen` use Windows' online speech recognition: audio goes to Microsoft under Windows' own privacy terms, not to the Ollama endpoint. The application stores no audio.
+- Speak and `listen` turn speech into text on this computer with whisper.cpp, and the application stores no audio. Only the text goes on, to the Ollama endpoint. With `speech_engine = windows`, Windows' online speech recognition sends the audio to Microsoft under Windows' own privacy terms.
 
 ## Packaging and recovery
 
@@ -1303,7 +1319,7 @@ Data flow depends on configuration:
 .\package.ps1 -NoData -Zip
 ```
 
-The script rebuilds the executables and recreates `dist/agent/`. It includes the GUI, CLI, and recovery executables, shared configuration, factory prompts, custom-agent definitions, Python scripts, avatar folders, `run.ps1`, and a generated `README.txt`.
+The script rebuilds the executables and recreates `dist/agent/`. It includes the GUI, CLI, and recovery executables, shared configuration, factory prompts, custom-agent definitions, Python scripts, avatar folders, whisper's two model files (`data\whisper\`, about 191 MB, also with `-NoData`), `run.ps1`, and a generated `README.txt`.
 
 By default it also includes the knowledge JSON and saved index. `-NoData` excludes those documents and the index. `data/avatar/` is always copied, model files included, so large models enlarge the package; remove avatars you do not need before packaging. Machine settings, configuration backups, life files, workspace outputs, `endocrine_sim.exe`, and `avatar_render.exe` are not copied, so agents start new lives on the destination. `-Zip` also writes `dist/agent.zip`.
 
@@ -1329,11 +1345,42 @@ Recovery writes **built-in settings**, including `llama3.2`, `qwen3-vl:4b-instru
 
 ## Troubleshooting
 
+### Speak: quick checks
+
+Try these in order:
+
+1. **Wait for green.** Start talking only when the button says **Speak now** in green. The first time after the program opens, **Wait...** lasts a few seconds while the speech model loads.
+2. **Check the microphone in Windows.** Open *Settings > System > Sound*, choose your microphone under *Input*, and talk: its level must move. If it does not, the microphone is muted, unplugged, or not the one Windows uses.
+3. **Allow the microphone.** In *Settings > Privacy & security > Microphone*, turn on *Microphone access* and *Let desktop apps access your microphone*. Without them, Windows gives the program silence.
+4. **Close other programs that use the microphone**, such as a call.
+5. **Speak near the microphone, then stop.** Speak writes after 2 seconds of quiet. In a noisy or shared room, a headset microphone works best.
+6. **Wrong language?** Speak uses Windows' language. To choose another, set `speech_language = pt` (or `en`, `es`, and so on, or `auto` to detect it) in `config\settings.txt`, then restart the program. When installed, that file is in `%LOCALAPPDATA%\Programs\Local AI Agent\config\`.
+7. **Too slow?** Download `ggml-base-q5_1.bin` from [huggingface.co/ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) into `data\whisper\`, and set `speech_model = ..\data\whisper\ggml-base-q5_1.bin`. It is about 3× faster and makes more mistakes.
+8. **Still failing?** Close the program and open it again. If a model file is missing, install the program again.
+
+What Speak's messages mean:
+
+| Message or symptom | What to do |
+| --- | --- |
+| *Speak: whisper's model is not at …* or *the voice detector is not at …* | A model file is missing from `data\whisper\`. Install the program again, or put the file back at the path the message names. |
+| *Speak: The microphone gives no sound at all* | The microphone is muted, or Windows denies it to desktop apps. See checks 2 and 3. |
+| *Speak: No microphone is available* | Plug in or turn on a microphone. See check 2. |
+| *Speak: Another program holds the microphone* | Close that program, or end its call. |
+| *Speak: Heard sound but could not make out words* | There was sound but no speech, or the words were unclear. Say it again, nearer the microphone. |
+| Speak stops without text | Nothing was heard for 10 seconds. Start talking when the button turns green. |
+| **Writing...** takes several seconds | Normal: whisper takes about as long as you spoke, and longer while Ollama is busy. See check 7. |
+| Speak writes other people's words | Anyone talking near the microphone counts. Use a headset microphone. |
+| *Speak: Windows' dictation failed without saying why* | Only with `speech_engine = windows`. Microsoft supports that dictation only in packaged apps, and this program is not one. Set `speech_engine = whisper`. |
+| *Speak: Online speech recognition is off* | Only with `speech_engine = windows`. Turn it on in *Settings > Privacy & security > Speech*; what you say then goes to Microsoft. |
+| *Speak: Windows has no speech recognizer for …* or *no dictation in …* | Only with `speech_engine = windows`. Add the speech pack in *Settings > Time & language > Language & region*, the language's options, *Speech*. |
+
+### Other problems
+
 | Symptom | What to check |
 | --- | --- |
 | `g++` is not recognized | Add the MSYS2 UCRT64 `bin` directory to the PowerShell session's `PATH`. |
 | `nlohmann/json.hpp` is missing | Install the UCRT64 nlohmann-json package using the same compiler environment. |
-| Stale objects or link failures after a toolchain/header change | Run `build.ps1 -Clean`; incremental ImGui checks track source timestamps, not all header dependencies. |
+| Stale objects or link failures after a toolchain/header change | Run `build.ps1 -Clean`; incremental ImGui and whisper.cpp checks track source timestamps, not header dependencies. |
 | Empty/invalid model response | Check the effective endpoint, server reachability, and installed model. |
 | `run.ps1` starts local Ollama but keeps waiting | A configured remote endpoint remains unreachable; starting a local process cannot repair that server. |
 | Model does not support tools | Select a tool-capable model. The harness falls back to plain chat and disables tool execution for that model. |
@@ -1362,10 +1409,6 @@ Recovery writes **built-in settings**, including `llama3.2`, `qwen3-vl:4b-instru
 | An imported animation was rejected | The file has no tracks that the avatar's rig can play. Rename its bones to match `rig.txt`. |
 | The agent seems stuck in a life state | A new state needs 30 seconds of consistent readings, and levels settle over minutes. To reset, close the window and delete `data/life/<agent>.txt`. |
 | A reply talks about the agent's feelings | The mood note asks the model not to, but small models may still do so. Homeostasis sends no note. |
-| *Speak: Online speech recognition is off* | Windows dictation needs it: *Settings > Privacy & security > Speech*. What you say then goes to Microsoft. |
-| *Speak: Windows has no speech recognizer for …* | Install the speech pack for Windows' speech language: *Settings > Time & language > Language & region*, the language's options, *Speech*. |
-| *Speak: Windows denies the microphone* | Allow the microphone, for desktop apps too: *Settings > Privacy & security > Microphone*. |
-| Speak stops without text | Nothing was heard for 10 seconds. Start talking when the button turns green and says **Speak now**. |
 | Agent control ends at once: *You used the mouse or the keyboard* | Any physical input during a run ends it, even a slight mouse movement. Keep your hands off both until the window returns. |
 | Agent control describes the screen wrongly, or clicks at random | `control_model` must have vision: check `ollama show <model>` for `vision` and `tools`. A text-only model cannot see the pictures. |
 | Agent control clicks a little off target | Small models are imprecise; a larger vision model clicks more accurately. The screen tools handle Windows' display scaling themselves. |
@@ -1403,15 +1446,37 @@ A practical Windows smoke check after changes is:
 12. Click **Speak**, say a sentence when the button turns green, and check the text in the box. Repeat with **Send what I say** checked.
 13. Type `Open Notepad and type hello` and click **Control**. Keep your hands off the mouse and keyboard, and confirm that the window minimizes, Notepad shows `hello`, and the window returns with the result. Run it again and move the mouse during the run: it must end as *Stopped*.
 
-**Documentation review:** this README was prepared from source revision [`0e30ad2`](https://github.com/JC4Job/Local-AI-Agent/tree/0e30ad23fc85b93b51613e65aaef2fff0d3551f6). Windows compilation, GUI execution, and end-to-end model behavior were not verified during that documentation review. The agent body, avatar, animation, and renderer sections, and the `delete_file` and model-setting updates, were added on 2026-11-24 from the working tree. They were checked against the source, but the programs were not built or run for that update.
+### Speak moved from Windows dictation to whisper.cpp (December 2026)
 
-The voice input and Agent control sections, and the screen, input, and speech code reference, were added on 2026-12-17 from the working tree. For that change, the programs were built with `build.ps1` and checked with test programs:
+**The problem.** Speak showed **Hearing...**, then stopped without text, or with *Windows' dictation failed twice without saying why*. Windows heard the voice, but its online recognizer answered `Unknown` for every phrase, even from a new recognizer. Microsoft supports these speech APIs only in packaged (MSIX) apps, and this program installs as an ordinary desktop app. The old code also retried in silence, so the microphone reopened and the button seemed to do nothing.
 
-- Dictation start-up, threading, and error messages were checked, but not dictation of a live voice.
-- An Agent control run against a stand-in Ollama server drove a test window: minimizing, `listen`, clicking, typing, user take-over, the task log, and the tools offered.
-- `qwen3-vl:4b-instruct` was run on a drawn screen without sending input.
+**What was done.**
 
-A full Agent control run on a real desktop was not part of that check.
+- All speech code is in `src/speech/`, behind one interface, `SpeechToText`. The rest of the program includes only `SpeechToText.hpp`. The folder compiles as one object, `build/speech.o`, so whisper's and Windows' speech headers stay inside it.
+- The default engine is now whisper.cpp 1.9.6 (`WhisperSpeech`), on the CPU, with the `small` model (190 MB). The Silero voice detector (0.9 MB) checks each phrase for speech before whisper reads it.
+- `Microphone` records at 16 kHz and finds where each phrase starts and ends from the room's noise level.
+- Windows dictation is still available with `speech_engine = windows`. Its silent retry was removed, and its error now names the cause.
+- Four settings were added: `speech_engine`, `speech_model`, `speech_vad_model`, and `speech_language`.
+- `AgentVoiceBridge` uses only the interface, and switches engines when the settings change.
+- whisper.cpp is copied into `third_party/whisper.cpp/` and built by `build.ps1`. The package and the installer include both model files in `data\whisper\`, and the uninstaller removes them.
+
+**Results.** A test program fed recordings through the same code Speak uses: phrase detection, the voice detector, and whisper.
+
+| Test | Result |
+| --- | --- |
+| Portuguese sentence, Windows' own voice, background noise 30 and 400 RMS | Written word for word: *Abra o bloco de notas e escreva uma lista de compras, arroz, feijão, café e pão.* The language came from Windows (`pt`). |
+| English recording, background noise 400 and 1500 RMS | Written word for word. |
+| Noise alone, 400 and 1500 RMS | No phrase started, and nothing was written. |
+| 3 seconds of noise sent straight to whisper | whisper wrote "e". The voice detector rejects it, so Speak writes nothing. |
+| Speed on an i7-11390H laptop CPU | 6–8 seconds to write an 8-second sentence. |
+| Build and installer | `build.ps1` built everything without warnings. The installer is 175 MB. |
+
+**Not tested yet.**
+
+- Speak with a live voice through a real microphone (step 12 above).
+- Agent control on a real desktop (step 13 above). So far, a stand-in Ollama server drove it on a test window, checking minimizing, `listen`, clicking, typing, and the user taking the computer back. `qwen3-vl:4b-instruct` was also run on a drawn screen without sending input.
+
+If Speak does not work, see [Speak: quick checks](#speak-quick-checks).
 
 ## License and dependencies
 

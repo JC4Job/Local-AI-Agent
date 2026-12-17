@@ -5,6 +5,7 @@
 #              its own with Settings) nor backup\.
 #   scripts\   the search scripts (Python)
 #   data\      the knowledge base and its index, unless -NoData; always data\avatar\ (each agent's avatar folder)
+#              and data\whisper\ (Speak's speech model and voice detector, about 190 MB)
 #   src\obj\   the avatar models, at the path each data\avatar\<agent name>\model.txt names them by
 #   run.ps1, README.txt
 # Last, it checks that no file in it holds this computer's user folder or user name.
@@ -43,6 +44,11 @@ if (-not $NoData) {
 # The avatars are part of the window, not of the knowledge base: copied even with -NoData. Their models keep
 # their path relative to the folder, since each model.txt names them that way.
 if (Test-Path data\avatar) { Copy-Item data\avatar "$out\data\avatar" -Recurse }
+# Speak's model files (src/speech/SpeechWhisper.hpp): part of the window too. Not a download left half done.
+if (Test-Path data\whisper) {
+    New-Item -ItemType Directory -Force "$out\data\whisper" | Out-Null
+    Copy-Item data\whisper\*.bin "$out\data\whisper"
+}
 if (Test-Path src\obj) {
     New-Item -ItemType Directory -Force "$out\src" | Out-Null
     Copy-Item src\obj "$out\src\obj" -Recurse
@@ -85,9 +91,10 @@ replaces in config\backup\.
 
 For people who cannot use the mouse and keyboard, or find them hard: Speak writes what you say into the
 message box, and Control has the agent work this computer's screen on a goal, typed or said (the last model
-above, which needs vision). Move the mouse or press a key to take the computer back. Both use Windows'
-dictation, which needs Settings > Privacy & security > Speech > Online speech recognition on: what you say
-goes to Microsoft.
+above, which needs vision). Move the mouse or press a key to take the computer back. What you say is made
+into text on this computer by whisper (data\whisper\), in Windows' language: nothing you say leaves it, and
+no internet is needed. It needs a processor from 2013 (Intel) or 2017 (AMD) on, and takes a few seconds per
+phrase. speech_engine = windows in config\settings.txt uses Windows' online dictation instead.
 
 The avatar beside each conversation plays the animation of the agent's state. Each agent's avatar is its own
 folder, data\avatar\<agent name>\: model.txt, camera.txt, lights.txt, rig.txt and anims\<state>.anim (the
@@ -96,8 +103,9 @@ formats are in data\avatar\README.txt). Right-click the avatar to import an anim
 [IO.File]::WriteAllText("$out\README.txt", $readme.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
 
 # No file may hold this computer's user folder or user name, in UTF-8/ANSI or UTF-16.
+# NOTE: not the speech models: downloaded, not written here, and 190 MB read three times over.
 $needles = @($env:USERPROFILE, $env:USERNAME) | Where-Object { $_ }
-$found = foreach ($file in Get-ChildItem $out -Recurse -File) {
+$found = foreach ($file in Get-ChildItem $out -Recurse -File | Where-Object { $_.DirectoryName -ne "$out\data\whisper" }) {
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
     $texts = [Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)
     foreach ($needle in $needles) {
