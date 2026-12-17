@@ -122,6 +122,14 @@ public:
     void SetStreamHandler(StreamHandler handler) { agent_.SetStreamHandler(std::move(handler)); }
 
     /*
+     * The ChatAgent that does the steps, for a front end to give it more tools or fewer (AgentControl: the
+     * screen's, without the files and searches).
+     *
+     * WARNING: not while Run() is running.
+     */
+    ChatAgent& Chat() { return agent_; }
+
+    /*
      * Receives the note the model ends each step with, so a window can keep it once the stream moves on to the
      * next step. The last step's reply is not sent here: it is the run's result (Result::summary).
      *

@@ -31,6 +31,11 @@ num_predict = 4096
 max_tool_rounds = 5
 # Longest run of execute_code and of the search scripts, in milliseconds.
 code_timeout_ms = 10000
+# true: the word lists below (file_task_actions ... words_before_web) steer the tools, for a small model
+# that cannot choose them alone: a file task hides the searches, a request to delete stops write_file from
+# emptying a file, a request for the internet searches it first. false: the lists are not used and the
+# model chooses its tools by itself, for a model that does that well.
+use_model_crutch = true
 
 # --- Autonomous mode (agent.exe --auto "goal", or Run task in the window) ---
 # Most steps one goal may take. Each step is up to max_tool_rounds rounds of tool calls and a note; on a
@@ -38,6 +43,13 @@ code_timeout_ms = 10000
 autonomous_max_steps = 10
 # Instructions added to the system prompt in this mode.
 autonomous_prompt_file = autonomous_prompt.txt
+
+# --- Agent control (the window's Control button: the agent works this computer on its screen) ---
+# The model it uses needs Ollama's 'vision' and 'tools' capabilities (ollama show <model>). Each step is
+# Run task's: autonomous_max_steps and max_tool_rounds above bound it too.
+control_model = qwen3-vl:4b-instruct
+# Its whole system prompt: how to work the screen.
+control_prompt_file = control_prompt.txt
 
 # --- Folders and files ---
 scripts_dir = ..\scripts

@@ -50,14 +50,14 @@ if (Test-Path src\obj) {
 Copy-Item run.ps1 $out
 
 # The models the README names: the ones settings.txt asks for.
-$models = @{ model = 'llama3.2'; embed_model = 'bge-m3' }
+$models = @{ model = 'llama3.2'; embed_model = 'bge-m3'; control_model = 'qwen3-vl:4b-instruct' }
 foreach ($line in Get-Content config\settings.txt -Encoding UTF8) {
     $line = $line.Trim()
     if (-not $line -or $line.StartsWith('#') -or -not $line.Contains('=')) { continue }
     $key, $value = $line.Split([char[]]'=', 2) | ForEach-Object { $_.Trim() }
     if ($models.ContainsKey($key)) { $models[$key] = $value }
 }
-$pulls = (@($models.model, $models.embed_model) | Where-Object { $_ } | ForEach-Object { "      ollama pull $_" }) -join "`r`n"
+$pulls = (@($models.model, $models.embed_model, $models.control_model) | Where-Object { $_ } | ForEach-Object { "      ollama pull $_" }) -join "`r`n"
 
 $readme = @"
 Local AI agent, with a window (bin\agent_gui.exe) and a console (bin\agent.exe), on models run by Ollama.
@@ -82,6 +82,12 @@ First run
 
 If the configuration breaks: bin\restore_config.exe writes the defaults back, and keeps a copy of what it
 replaces in config\backup\.
+
+For people who cannot use the mouse and keyboard, or find them hard: Speak writes what you say into the
+message box, and Control has the agent work this computer's screen on a goal, typed or said (the last model
+above, which needs vision). Move the mouse or press a key to take the computer back. Both use Windows'
+dictation, which needs Settings > Privacy & security > Speech > Online speech recognition on: what you say
+goes to Microsoft.
 
 The avatar beside each conversation plays the animation of the agent's state. Each agent's avatar is its own
 folder, data\avatar\<agent name>\: model.txt, camera.txt, lights.txt, rig.txt and anims\<state>.anim (the

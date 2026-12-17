@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 # config\machines\<computer name>.txt over it (the Settings window of agent_gui.exe writes it).
 # These defaults match src/agent/AgentConfig.hpp, for keys both files leave out.
 $settings = @{
-    model = 'llama3.2'; embed_model = 'bge-m3'; endpoint = 'http://127.0.0.1:11434/api/chat'
+    model = 'huihui_ai/llama3.2-abliterate:3b'; embed_model = 'bge-m3'; endpoint = 'http://127.0.0.1:11434/api/chat'
     num_ctx = '16384'; num_predict = '4096'; embed_num_ctx = '1024'
 }
 $machine = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { 'local' }

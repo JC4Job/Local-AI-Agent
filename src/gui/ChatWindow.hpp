@@ -26,7 +26,7 @@
  * the next start. Every agent has its own conversation and worker, so they work at the same time. Delete agent,
  * in an agent's tab, removes its file (a copy goes to config\backup\).
  *
- * Settings, in the header, opens the settings of the agent in the tab shown: its model, the size of its
+ * Settings, in the header, opens the settings of the agent in the tab shown: its model and Agent control's, the size of its
  * context and replies, its tool rounds and Run task steps, how much a knowledge base search returns, and, for
  * an agent made in the window, its instructions. The default agent's are every agent's base, saved in this
  * computer's settings file (ChatAgentConfig::SaveMachineSettings) with what is the same for every agent (the
@@ -85,6 +85,7 @@ private:
         int         tab_id               = 0;      // the agent they belong to
         bool        base                 = false;  // it is the default agent, whose settings are every agent's base
         std::string model;
+        std::string control_model;                 // Agent control's, which needs vision
         int         num_ctx              = 0;
         int         num_predict          = 0;
         int         max_tool_rounds      = 0;
@@ -99,6 +100,7 @@ private:
         static SettingsForm Of(const ChatAgentConfig& config) {
             SettingsForm f;
             f.model                = config.model;
+            f.control_model        = config.control_model;
             f.num_ctx              = config.num_ctx;
             f.num_predict          = config.num_predict;
             f.max_tool_rounds      = config.max_tool_rounds;
@@ -114,6 +116,7 @@ private:
         ChatAgentConfig::Values AgentValues() const {
             return {
                 {"model",                ui::Trim(model)},
+                {"control_model",        ui::Trim(control_model)},
                 {"num_ctx",              std::to_string(num_ctx)},
                 {"num_predict",          std::to_string(num_predict)},
                 {"max_tool_rounds",      std::to_string(max_tool_rounds)},
@@ -428,6 +431,12 @@ private:
         ui::Dim("When agents with different models, or the same model with a different context window, take "
                 "turns, Ollama loads the model again, which takes a while on a small machine.");
         ImGui::Spacing();
+        ImGui::PushID("control_model");
+        DrawModelChoice(f.control_model, "Agent control model");
+        ImGui::PopID();
+        ui::Dim("The model Control works the computer with: it must see pictures, so it needs Ollama's 'vision' "
+                "capability as well as 'tools' (ollama show <model>).");
+        ImGui::Spacing();
 
         ImGui::SeparatorText("Context and replies");
         NumberField("Context window (num_ctx)", f.num_ctx, 1024,
@@ -520,6 +529,11 @@ private:
         f.model = ui::Trim(f.model);
         if (f.model.empty() || f.model.find_first_of(" \t") != std::string::npos) {
             f.error = "Choose the model the agent uses.";
+            return false;
+        }
+        f.control_model = ui::Trim(f.control_model);
+        if (f.control_model.empty() || f.control_model.find_first_of(" \t") != std::string::npos) {
+            f.error = "Choose the model Agent control uses.";
             return false;
         }
         ChatAgentConfig::Values values = f.AgentValues();
@@ -664,11 +678,11 @@ private:
     }
 
     // The model: a list of the models pulled in Ollama when it answered, a text box otherwise.
-    void DrawModelChoice(std::string& model) {
+    void DrawModelChoice(std::string& model, const char* label = "Model") {
         const std::string embed = tabs_.front()->Settings().embed_model;
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20.0f);
         if (models_.names.empty()) {
-            ImGui::InputText("Model", &model);
+            ImGui::InputText(label, &model);
             ui::Dim(listing_models_ ? "Looking for the models installed in Ollama..."
                     : models_.error.empty()
                         ? "Ollama has no models pulled. Type the name of one to pull (ollama pull <model>)."
@@ -676,7 +690,7 @@ private:
                           "one, as ollama list shows it.");
             return;
         }
-        if (ImGui::BeginCombo("Model", model.c_str())) {
+        if (ImGui::BeginCombo(label, model.c_str())) {
             for (const std::string& name : models_.names) {
                 if (SameModel(name, embed)) {
                     continue;  // the embedding model cannot chat

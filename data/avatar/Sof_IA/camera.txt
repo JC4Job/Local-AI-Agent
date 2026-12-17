@@ -11,7 +11,7 @@
 # Format: one "key = value" per line. Lines starting with # are comments. Numbers use a decimal point.
 
 target   = auto
-distance = auto
+distance = 5.5
 height   = 0.35
 fov      = 28
 

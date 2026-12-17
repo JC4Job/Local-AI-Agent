@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include <iostream>
 
 /*
@@ -67,7 +68,18 @@ private:
 
 class AgentHarness {
 public:
-    using ToolHandler   = std::function<std::string(const json&)>;
+    /*
+     * What a tool gives the model: text, and pictures (PNG or JPEG in base64) for a model with vision, such as
+     * AgentScreenBridge's screenshots. A handler that returns a string gives text alone.
+     */
+    struct ToolResult {
+        std::string              text;
+        std::vector<std::string> images;
+
+        ToolResult(std::string t = {}) : text(std::move(t)) {}
+        ToolResult(const char* t) : text(t) {}
+    };
+    using ToolHandler   = std::function<ToolResult(const json&)>;
     // Receives one status line at a time (tool dispatched, reply cut off...), with no surrounding newlines.
     using EventHandler  = std::function<void(const std::string&)>;
     /*
@@ -299,6 +311,12 @@ private:
      */
     static constexpr size_t         kBytesPerToken          = 3;
     static constexpr size_t         kTokensPerMessage       = 8;  // role markers the chat template adds around each message
+    /*
+     * A picture in the context: Qwen2.5-VL makes ~1200 tokens of a 1280x720 screenshot, Ollama counts 768 for
+     * a CLIP model. Over on purpose, as kBytesPerToken.
+     */
+    static constexpr size_t         kTokensPerPicture       = 1500;
+    static constexpr size_t         kKeepPictures           = 2;  // see ForgetOldPictures: the screen before and after
 
     /*
      * Runs the calls in order. True when one of them was a tool registered with ends_prompt: its result is in
@@ -313,7 +331,7 @@ private:
             Notify("[Harness Dispatching Tool: " + fn_name + "]");
             ++last_prompt_.tool_calls;
 
-            std::string tool_result;
+            ToolResult tool_result;
             auto handler = tool_dispatch_.find(fn_name);
             if (cancel_.Cancelled()) {
                 // WARNING: every call must still get a result, or the conversation is malformed for the next prompt.
@@ -332,22 +350,47 @@ private:
                     tool_result = handler->second(fn_args);
                     if (final_tools_.count(fn_name)) {
                         ended_by    = fn_name;
-                        final_reply = tool_result;
+                        final_reply = tool_result.text;
                     }
                 } catch (const std::exception& e) {
                     // NOTE: shown to the user too: when only the model read it, a refused finish looked like it worked.
                     tool_result = "Error: tool '" + fn_name + "' failed: " + e.what();
-                    Notify("[Harness] " + tool_result);
+                    Notify("[Harness] " + tool_result.text);
                 }
             }
 
             messages_.push_back({
                 {"role", "tool"},
                 {"tool_name", fn_name},
-                {"content", tool_result}
+                {"content", tool_result.text}
             });
+            // Ollama hands the pictures of any message to the model, a tool's too, where its text is.
+            if (!tool_result.images.empty()) {
+                messages_.back()["images"] = std::move(tool_result.images);
+                ForgetOldPictures();
+            }
         }
         return !ended_by.empty();
+    }
+
+    /*
+     * Keeps the pictures of the last kKeepPictures messages that have some, and takes them out of the older
+     * ones, with a note in their place: what an old screenshot showed is gone from the screen anyway, and each
+     * picture takes over a thousand tokens.
+     *
+     * WARNING: without this a few screenshots fill the context, and Ollama silently drops the oldest messages,
+     * the question first.
+     */
+    void ForgetOldPictures() {
+        size_t kept = 0;
+        for (size_t i = messages_.size(); i-- > 1;) {
+            json& msg = messages_[i];
+            if (msg.contains("images") && kept++ >= kKeepPictures) {
+                msg.erase("images");
+                msg["content"] = msg.value("content", std::string()) +
+                                 "\n[Its picture is no longer shown: only the latest ones are kept.]";
+            }
+        }
     }
 
     /*
@@ -483,6 +526,10 @@ private:
         size_t bytes = msg.value("content", std::string()).size();
         if (msg.contains("tool_calls")) {
             bytes += msg["tool_calls"].dump().size();
+        }
+        // The pictures are not in the text: count them as the text they weigh as much as.
+        if (msg.contains("images")) {
+            bytes += msg["images"].size() * kTokensPerPicture * kBytesPerToken;
         }
         return EstimateTokens(bytes) + kTokensPerMessage;
     }

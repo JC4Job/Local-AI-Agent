@@ -38,7 +38,9 @@ $objects = foreach ($src in $imguiSources) {
 
 Write-Host "linking bin/agent_gui.exe"
 # comdlg32 and shell32: the avatar's Import animation (Open dialog) and Open the avatar folder (src/sys/Sys.hpp).
-& g++ @common -Wall src/gui/gui_main.cpp @objects -o bin/agent_gui.exe -mwindows @link -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lgdi32 -limm32 -lcomdlg32 -lshell32
+# windowscodecs, runtimeobject and ole32: Agent control's pictures of the screen (src/img/Img.hpp) and Speak's
+# dictation (src/sys/SysSpeechRecognizer.hpp).
+& g++ @common -Wall src/gui/gui_main.cpp @objects -o bin/agent_gui.exe -mwindows @link -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lgdi32 -limm32 -lcomdlg32 -lshell32 -lwindowscodecs -lruntimeobject -lole32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "linking bin/agent.exe"

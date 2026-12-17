@@ -14,6 +14,8 @@
 
 #include "imgui.h"
 #include "misc/cpp/imgui_stdlib.h"
+#include "agent/AgentControl.hpp"
+#include "agent/AgentVoiceBridge.hpp"
 #include "agent/AutonomousAgent.hpp"
 #include "agent/ChatAgent.hpp"
 #include "bio/EndocrineSystem.hpp"
@@ -33,6 +35,15 @@
  * it calls finish (AutonomousAgent.hpp). Each step's note is kept as the step ends, and the result comes last.
  * The task agent is a second ChatAgent with its own conversation: the chat does not see the tasks, and a task
  * does not see the chat.
+ *
+ * Control sends the message to Agent control instead (agent/AgentControl.hpp), a third one: the goal is worked
+ * on the screen, the agent looking, clicking and typing with control_model, which has vision. With the box
+ * empty, the user says the goal first. The window is minimized meanwhile, and comes back when the agent asks
+ * the user something (shown as a step, answered aloud) and when the run ends.
+ *
+ * Speak writes what the user says into the box (agent/AgentVoiceBridge.hpp), on a thread of its own, so it
+ * works while the agent does; with "Send what I say" it is sent at once. The tab has one microphone, which
+ * Agent control's listen uses too, so Speak waits while Agent control runs.
  *
  * WARNING: the worker never touches UI state. It posts events (tool activity, pieces of the reply as the model
  * writes them, step notes, the final reply) to an inbox, and Poll() applies them on the UI thread every frame,
@@ -85,6 +96,12 @@ public:
             };
         const ChatAgent::FeelingHandler on_feeling = [session](Feeling feeling) { session->Feel(feeling); };
         const ChatAgent::MoodSource     mood       = [session] { return session->CurrentMood(); };
+        const AutonomousAgent::StepHandler on_step = [session, name = config.agent_name](int step,
+                                                                                         const std::string& note) {
+            Event e{Event::StepNote, note};
+            e.title = name + " (step " + std::to_string(step) + ")";
+            session->Post(std::move(e));
+        };
 
         name_           = config.agent_name;
         task_max_steps_ = config.autonomous_max_steps;
@@ -104,21 +121,32 @@ public:
         session_->agent->SetFeelingHandler(on_feeling);
         session_->agent->SetMoodSource(mood);
 
+        // No confirmation for Agent control: it has no code tool, and its window is minimized as it works.
+        session_->control = std::make_unique<AgentControl>(
+            on_activity, task_config, session_->voice,
+            [session](const std::string& question) { session->Post(Event::Question, question); });
+        session_->control->SetOwnWindow(static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw));
+        session_->control->SetStreamHandler(on_stream);
+        session_->control->SetFeelingHandler(on_feeling);
+        session_->control->SetMoodSource(mood);
+        session_->control->SetStepHandler(on_step);
+
         session_->task = std::make_unique<AutonomousAgent>(on_activity, std::move(task_config));
         session_->task->SetStreamHandler(on_stream);
         session_->task->SetConfirmHandler(on_confirm);
         session_->task->SetFeelingHandler(on_feeling);
         session_->task->SetMoodSource(mood);
-        session_->task->SetStepHandler([session, name = name_](int step, const std::string& note) {
-            Event e{Event::StepNote, note};
-            e.title = name + " (step " + std::to_string(step) + ")";
-            session->Post(std::move(e));
-        });
+        session_->task->SetStepHandler(on_step);
     }
 
     ~AgentTab() {
         SaveLife();  // as it is now: a worker still busy is let go below, and what it feels after is lost
         session_->Answer(false);  // WARNING: a worker waiting for a confirmation would otherwise wait forever
+        session_->control->Cancel();  // WARNING: let go, it would go on working the screen with no window left
+        session_->voice.Cancel();
+        if (listener_.joinable()) {
+            listener_.join();  // the microphone stops within a few hundredths of a second
+        }
         if (!worker_.joinable()) {
             return;
         }
@@ -150,7 +178,7 @@ public:
     // What the agent is doing, for the window's header.
     std::string Status() const {
         if (!busy_) {
-            return "Ready";
+            return listening_ ? "Listening" : "Ready";
         }
         if (WaitingQuestion()) {
             return "Waiting for your answer";
@@ -159,7 +187,7 @@ public:
         if (stopping_) {
             return "Stopping... " + seconds;
         }
-        return (task_ ? "Working on the task... " : "Thinking... ") + seconds;
+        return (control_ ? "Working the computer... " : task_ ? "Working on the task... " : "Thinking... ") + seconds;
     }
 
     /*
@@ -182,6 +210,7 @@ public:
     void ApplySettings(const ChatAgentConfig& config) {
         session_->agent->ApplySettings(config);
         session_->task->ApplySettings(config);
+        session_->control->ApplySettings(config);
         task_max_steps_ = config.autonomous_max_steps;
     }
 
@@ -224,7 +253,7 @@ public:
         const ImGuiStyle& style   = ImGui::GetStyle();
         const float       line    = ImGui::GetTextLineHeight();
         const float       input_h = line * 3.0f + style.FramePadding.y * 2.0f;
-        const float       below   = input_h + line + style.ItemSpacing.y * 2.0f;  // the input and its hint
+        const float       below   = input_h + ImGui::GetFrameHeight() + style.ItemSpacing.y * 2.0f;  // the input and its hint
 
         const Action action = DrawAbout();
         ui::DrawLife(body_view_, name_);
@@ -243,20 +272,25 @@ private:
     using Clock = std::chrono::steady_clock;
 
     struct Event {
-        enum Kind { Activity, Delta, Reply, StepNote, TaskEnd };
+        // Heard: what Speak heard. Question: what Agent control's model asks the user, who answers aloud.
+        enum Kind { Activity, Delta, Reply, StepNote, TaskEnd, Heard, Question };
         Kind        kind;
         std::string text;
         bool        first = false;  // Delta: the first piece of a call to the model; it replaces the draft
-        std::string title;          // StepNote, TaskEnd: the line shown above the text
+        std::string title;          // StepNote, TaskEnd: the line shown above the text; Heard: why nothing was
         bool        ok    = false;  // TaskEnd: the model called finish
     };
+
+    enum class Turn { Chat, Task, Control };  // what Send does with the message: see Send
 
     // Shared between the UI thread and the worker.
     struct Session {
         std::mutex                       mu;
         std::vector<Event>               inbox;
         std::unique_ptr<ChatAgent>       agent;
-        std::unique_ptr<AutonomousAgent> task;   // Run task; see RunTask
+        std::unique_ptr<AutonomousAgent> task;     // Run task; see RunTask
+        AgentVoiceBridge                 voice;    // the microphone: Speak, and Agent control's goal and listen
+        std::unique_ptr<AgentControl>    control;  // Agent control; after voice, which it holds
 
         void Post(Event event) {
             std::lock_guard<std::mutex> lock(mu);
@@ -348,6 +382,11 @@ private:
     bool                     busy_             = false;
     bool                     stopping_         = false;  // Stop pressed; waiting for the agent to return
     bool                     task_             = false;  // the turn under way is a task (Run task), not a chat reply
+    bool                     control_          = false;  // it is Agent control's (task_ too)
+    std::thread              listener_;                  // hears the user for Speak; see Listen
+    bool                     listening_        = false;
+    bool                     control_heard_    = false;  // what is heard is Agent control's goal (Control, box empty)
+    bool                     send_heard_       = false;  // "Send what I say": what is heard is sent at once
     int                      task_max_steps_   = 0;      // autonomous_max_steps, for the Run task tooltip
     Clock::time_point        busy_since_;
     bool                     scroll_to_bottom_ = false;
@@ -441,10 +480,16 @@ private:
                 if (!ui::IsBlank(e.text)) {
                     messages_.push_back({Role::Step, std::move(e.text), std::move(e.title)});
                 }
+            } else if (e.kind == Event::Question) {
+                messages_.push_back({Role::Step, std::move(e.text), name_ + " asks you: say your answer"});
+            } else if (e.kind == Event::Heard) {
+                Heard(ui::Trim(e.text), e.title);
             } else {
+                const std::string model = control_ ? Settings().control_model : Agent().Model();
                 busy_ = false;
                 stopping_ = false;
                 task_ = false;
+                control_ = false;
                 save_life_ = true;  // what the turn made it feel
                 draft_.clear();
                 if (e.kind == Event::TaskEnd) {
@@ -454,7 +499,7 @@ private:
                 } else if (e.text.rfind("Error:", 0) == 0) {
                     if (e.text.find("Empty or invalid response") != std::string::npos) {
                         e.text += Agent().Name() + "Agent it's running LLM Model" """\nIs Ollama running at " + Agent().Endpoint() + ", and is the model '" +
-                                  Agent().Model() + "' pulled (ollama pull " + Agent().Model() + ")?";
+                                  model + "' pulled (ollama pull " + model + ")?";
                     }
                     messages_.push_back({Role::Error, std::move(e.text)});
                 } else {
@@ -466,21 +511,25 @@ private:
         }
     }
 
-    // Sends the input as a chat message or, with `as_task`, as the goal of a task (Run task).
-    void Send(bool as_task) {
+    // Sends the input as a chat message, as the goal of a task (Run task) or as Agent control's goal.
+    void Send(Turn turn) {
+        static const char* const kTitles[] = {"", "You (task)", "You (agent control)"};
         std::string prompt = ui::Trim(input_);
         input_.clear();
-        messages_.push_back({Role::User, prompt, as_task ? "You (task)" : ""});
+        messages_.push_back({Role::User, prompt, kTitles[static_cast<int>(turn)]});
         scroll_to_bottom_ = true;
         busy_ = true;
-        task_ = as_task;
+        task_ = turn != Turn::Chat;
+        control_ = turn == Turn::Control;
         busy_since_ = Clock::now();
 
         if (worker_.joinable()) {
             worker_.join();  // the previous turn already posted its reply
         }
-        if (as_task) {
-            worker_ = std::thread([session = session_, goal = std::move(prompt)] { RunTask(*session, goal); });
+        if (task_) {
+            worker_ = std::thread([session = session_, goal = std::move(prompt), control = control_] {
+                RunTask(*session, goal, control);
+            });
             return;
         }
         worker_ = std::thread([session = session_, prompt = std::move(prompt)] {
@@ -497,13 +546,14 @@ private:
     }
 
     /*
-     * Worker thread: works on `goal` with the task agent, then posts the result. A run that failed because the
-     * model did not reply is posted as a chat reply's error is, with the same hint about Ollama.
+     * Worker thread: works on `goal` with the task agent, or with `control` Agent control, then posts the
+     * result. A run that failed because the model did not reply is posted as a chat reply's error is, with the
+     * same hint about Ollama.
      */
-    static void RunTask(Session& session, const std::string& goal) {
+    static void RunTask(Session& session, const std::string& goal, bool control) {
         AutonomousAgent::Result result;
         try {
-            result = session.task->Run(goal);
+            result = control ? session.control->Run(goal) : session.task->Run(goal);
         } catch (const std::exception& e) {
             session.Post(Event::Reply, std::string("Error: ") + e.what());
             return;
@@ -516,8 +566,8 @@ private:
             return;
         }
         Event e{Event::TaskEnd, std::move(result.summary)};
-        e.title = std::string("Task: ") + AutonomousAgent::Describe(result.outcome) + " after " +
-                  std::to_string(result.steps) + " step(s)";
+        e.title = std::string(control ? "Agent control: " : "Task: ") + AutonomousAgent::Describe(result.outcome) +
+                  " after " + std::to_string(result.steps) + " step(s)";
         e.ok    = result.outcome == AutonomousAgent::Outcome::Finished;
         session.Post(std::move(e));
     }
@@ -527,13 +577,52 @@ private:
         if (!busy_ || stopping_) {
             return;
         }
-        if (task_) {
+        if (control_) {
+            session_->control->Cancel();
+        } else if (task_) {
             session_->task->Cancel();
         } else {
             Agent().Cancel();
         }
         session_->Answer(false);
         stopping_ = true;
+    }
+
+    /*
+     * Listens to the user on the listener thread (AgentVoiceBridge::Hear): what they said comes back as a Heard
+     * event, for Heard.
+     */
+    void Listen() {
+        if (listener_.joinable()) {
+            listener_.join();  // the last one posted already
+        }
+        listening_ = true;
+        listener_  = std::thread([session = session_] {
+            Event e{Event::Heard, session->voice.Hear()};
+            e.title = session->voice.Error();
+            session->Post(std::move(e));
+        });
+    }
+
+    /*
+     * What the user said (`said`) goes in the box; sent at once when it is Agent control's goal or "Send what I
+     * say" is on, unless the agent is busy. `error`: why nothing was heard, shown as an error.
+     *
+     * NOTE: the box is not being typed in, so ImGui takes the new text: Speak took the focus from it.
+     */
+    void Heard(const std::string& said, const std::string& error) {
+        listening_ = false;
+        if (!error.empty()) {
+            messages_.push_back({Role::Error, "Speak: " + error});
+        }
+        if (!said.empty()) {
+            input_       = ui::IsBlank(input_) ? said : input_ + " " + said;
+            focus_input_ = true;
+            if (!busy_ && (control_heard_ || send_heard_)) {
+                Send(control_heard_ ? Turn::Control : Turn::Chat);
+            }
+        }
+        control_heard_ = false;
     }
 
     /*
@@ -578,7 +667,9 @@ private:
 
         if (messages_.empty() && !busy_) {
             ui::Dim("Ask anything. " + name_ + " can search your knowledge base and the internet, and run code on "
-                    "this machine. Run task gives it a goal to work on alone, step by step, until it is done.");
+                    "this machine. Run task gives it a goal to work on alone, step by step, until it is done. "
+                    "Control has it work this computer's screen for you, clicking and typing. Speak writes what "
+                    "you say.");
         }
 
         for (size_t i = 0; i < messages_.size(); ++i) {
@@ -592,7 +683,10 @@ private:
             ui::Wrapped(draft_);
             ImGui::TextColored(ui::kBusyColor, "%s is writing... %d s", name_.c_str(), BusySeconds());
         } else if (busy_) {
-            ImGui::TextColored(ui::kBusyColor, task_ ? "%s is working on the task... %d s" : "%s is thinking... %d s",
+            ImGui::TextColored(ui::kBusyColor,
+                               control_ ? "%s is working the computer... %d s"
+                               : task_  ? "%s is working on the task... %d s"
+                                        : "%s is thinking... %d s",
                                name_.c_str(), BusySeconds());
         }
 
@@ -638,17 +732,25 @@ private:
         ImGui::Spacing();
     }
 
+    /*
+     * The box, and two columns of buttons sharing its height: Send over Run task (Stop while the agent works),
+     * and Control over Speak. Under them "Send what I say" and a hint.
+     */
     void DrawInput(float height) {
         const ImGuiStyle& style = ImGui::GetStyle();
         // Wide enough for the longest label the buttons show.
-        const float send_w = std::max(ImGui::CalcTextSize("Stopping").x, ImGui::CalcTextSize("Run task").x) +
-                             style.FramePadding.x * 4.0f;
+        float button_w = 0.0f;
+        for (const char* label : {"Stopping", "Run task", "Control", "Speak now", "Hearing...", "Writing..."}) {
+            button_w = std::max(button_w, ImGui::CalcTextSize(label).x);
+        }
+        button_w += style.FramePadding.x * 4.0f;
+        const ImVec2 half(button_w, (height - style.ItemSpacing.y) * 0.5f);
 
         // Enter sends; Ctrl+Enter inserts a new line. Typing stays possible while the agent works.
         const ImGuiInputTextFlags flags =
             ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine;
         bool submit = ImGui::InputTextMultiline("##prompt", &input_,
-                                                ImVec2(-(send_w + style.ItemSpacing.x), height), flags);
+                                                ImVec2(-(button_w + style.ItemSpacing.x) * 2.0f, height), flags);
         // Enter takes the focus away from the box; give it back so the next message can be typed at once.
         if (submit || focus_input_) {
             ImGui::SetKeyboardFocusHere(-1);
@@ -658,24 +760,22 @@ private:
         const bool can_send = !busy_ && !ui::IsBlank(input_);
         bool run_task = false;
         ImGui::SameLine();
+        ImGui::BeginGroup();
         if (busy_) {
             // While the agent works, the button stops it.
             ImGui::BeginDisabled(stopping_);
             // NOTE: no Esc shortcut: in the focused input box, Esc reverts what is being typed.
-            if (ImGui::Button(stopping_ ? "Stopping" : "Stop", ImVec2(-FLT_MIN, height))) {
+            if (ImGui::Button(stopping_ ? "Stopping" : "Stop", ImVec2(button_w, height))) {
                 Stop();
             }
             ImGui::EndDisabled();
         } else {
-            // Send above Run task, the two sharing the height of the input box.
-            const ImVec2 button(-FLT_MIN, (height - style.ItemSpacing.y) * 0.5f);
-            ImGui::BeginGroup();
             ImGui::BeginDisabled(!can_send);
-            if (ImGui::Button("Send", button)) {
+            if (ImGui::Button("Send", half)) {
                 submit = true;
                 focus_input_ = true;
             }
-            if (ImGui::Button("Run task", button)) {
+            if (ImGui::Button("Run task", half)) {
                 run_task = true;
                 focus_input_ = true;
             }
@@ -686,19 +786,87 @@ private:
                                   "asks you first. The chat does not see the task or its result.",
                                   task_max_steps_);
             }
-            ImGui::EndGroup();
         }
+        ImGui::EndGroup();
 
-        ImGui::TextDisabled("%s", stopping_ ? "Stopping: a running tool finishes first (at most a few seconds)."
-                                  : task_   ? "The agent is working on the task alone. Stop ends it; you can type "
-                                              "your next message, or use the other agents, meanwhile."
-                                  : busy_   ? "The agent is working. Stop interrupts it; you can type your next "
-                                              "message, or use the other agents, meanwhile."
-                                            : "Enter to send  |  Ctrl+Enter for a new line  |  Run task: the agent "
-                                              "works on it alone until it is done");
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        ImGui::BeginDisabled(busy_ || listening_);
+        if (ImGui::Button("Control", half)) {
+            if (ui::IsBlank(input_)) {
+                control_heard_ = true;  // the goal is said
+                Listen();
+            } else {
+                Send(Turn::Control);
+            }
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Agent control: the agent works this computer for you on the goal in the box, on the\n"
+                              "screen: it looks, clicks and types, step by step, until it is done (at most %d steps).\n"
+                              "With the box empty, say the goal. This window gets out of the way meanwhile, and\n"
+                              "comes back when the agent asks you something or ends. Move the mouse or press a key\n"
+                              "to take the computer back. Model: %s, which needs vision.",
+                              task_max_steps_, Settings().control_model.c_str());
+        }
+        DrawSpeak(half);
+        ImGui::EndGroup();
+
+        ImGui::Checkbox("Send what I say", &send_heard_);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Speak sends the message as soon as you stop talking, without Enter or a click.");
+        }
+        ImGui::SameLine();
+        const SpeechRecognizer::Stage stage = session_->voice.Now();
+        ImGui::TextDisabled("%s", stage == SpeechRecognizer::Listening ? "Listening: speak now."
+                                  : stage != SpeechRecognizer::Idle    ? "Listening..."
+                                  : stopping_ ? "Stopping: a running tool finishes first (at most a few seconds)."
+                                  : control_  ? "The agent is working the computer. Move the mouse or press a key "
+                                                "to take it back."
+                                  : task_     ? "The agent is working on the task alone. Stop ends it; you can type "
+                                                "your next message, or use the other agents, meanwhile."
+                                  : busy_     ? "The agent is working. Stop interrupts it; you can type your next "
+                                                "message, or use the other agents, meanwhile."
+                                              : "Enter to send  |  Ctrl+Enter for a new line  |  Run task: the "
+                                                "agent works on it alone until it is done");
 
         if ((submit || run_task) && can_send) {
-            Send(run_task);
+            Send(run_task ? Turn::Task : Turn::Chat);
+        }
+    }
+
+    /*
+     * Speak: what the user says goes in the box (Listen). While the microphone is on, for Speak or for Agent
+     * control's listen, the button says what it does, lit when it is time to speak; clicking it then stops
+     * Speak.
+     */
+    void DrawSpeak(const ImVec2& size) {
+        static const char* const kStages[] = {"Wait...", "Speak now", "Hearing...", "Writing..."};
+        const SpeechRecognizer::Stage stage = session_->voice.Now();
+        const bool        on    = listening_ || stage != SpeechRecognizer::Idle;
+        const std::string label = std::string(on ? kStages[stage] : "Speak") + "###speak";
+        const bool        lit   = stage == SpeechRecognizer::Listening;
+        if (lit) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.25f, 1.0f));
+        }
+        ImGui::BeginDisabled(control_);  // Agent control's listen has the microphone
+        if (ImGui::Button(label.c_str(), size)) {
+            if (listening_) {
+                session_->voice.Cancel();
+            } else {
+                Listen();
+            }
+        }
+        ImGui::EndDisabled();
+        if (lit) {
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", listening_ ? "Click to stop listening."
+                                    : control_ ? "Agent control is using the microphone."
+                                               : "Say your message: it is written in the box. Windows' dictation,\n"
+                                                 "which needs Online speech recognition on (Settings > Privacy &\n"
+                                                 "security > Speech): what you say goes to Microsoft.");
         }
     }
 };

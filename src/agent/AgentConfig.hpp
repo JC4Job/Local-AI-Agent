@@ -16,6 +16,11 @@
 #include "framework/FileSystem.hpp"
 #include "sys/Sys.hpp"
 
+#include "AgentSearchAction.hpp"
+#include "AgentToolDescriptions.hpp"
+#include "fs/AgentFileAction.hpp"
+#include "fs/AgentFileDependency.hpp"
+
 /*
  * ChatAgentConfig - the agent's settings.
  *
@@ -32,8 +37,9 @@
  * A key the files leave out keeps its default; with no files the agent runs on the defaults alone. Changing
  * the model or the prompt takes a restart, not a rebuild.
  *
- * The directives the model follows (which tool for which request, how to answer, how to work alone) are not in
- * the code: they are config\system_prompt.txt and config\autonomous_prompt.txt. config\defaults\ holds their
+ * The directives the model follows (which tool for which request, how to answer, how to work alone, how to work
+ * the screen) are not in the code: they are config\system_prompt.txt, config\autonomous_prompt.txt and
+ * config\control_prompt.txt. config\defaults\ holds their
  * factory copies, read when a prompt file is missing and written back by restore_config.exe (with
  * DefaultSettingsText() for settings.txt). With neither, the short built-in kFallbackSystemPrompt is used.
  *
@@ -64,11 +70,8 @@ struct ChatAgentConfig {
         long long min;
         long long max;
     };
-
     /*
      * Shown after the name in the banner (ChatAgent.hpp).
-     *
-     * WARNING: the banner prints it with 2 decimals, so 0.001 shows as "v0.00".
      */
     static constexpr float       kAgentVersion = 0.001f;
     static constexpr const char* kAgentName    = "Sof_IA";
@@ -83,6 +86,13 @@ struct ChatAgentConfig {
     static constexpr const char* kModel        = "llama3.2";
     // Local embedding model (in Ollama) for search by meaning; empty: keywords only.
     static constexpr const char* kEmbedModel   = "bge-m3";
+    /*
+     * The model Agent control works the computer with (AgentControl.hpp). It needs Ollama's 'vision' and
+     * 'tools' capabilities. Qwen3-VL gives positions on a picture as 0..1000, as the screen tools take them, and
+     * the instruct build does not think first, which on a CPU would take minutes per step. Also works:
+     * qwen3-vl:8b-instruct (better aim, twice as slow), gemma4:12b.
+     */
+    static constexpr const char* kControlModel = "qwen3-vl:4b-instruct";
 
     /*
      * Sizes, in tokens (about 3/4 of a word each).
@@ -98,9 +108,9 @@ struct ChatAgentConfig {
      * the cap: an overflowing reply then runs until the HTTP timeout.
      */
     //                                                              default  min   max
-    static constexpr NumberDefault<int>      kNumCtx             = {16384,   1024, 1 << 20};
-    static constexpr NumberDefault<int>      kNumPredict         = {4096,    64,   1 << 20};
-    static constexpr NumberDefault<int>      kEmbedNumCtx        = {1024,    256,  1 << 16};
+    static constexpr NumberDefault<int>      kNumCtx             = {32768,   2048, 1 << 20};
+    static constexpr NumberDefault<int>      kNumPredict         = {8192,    512,  1 << 20};
+    static constexpr NumberDefault<int>      kEmbedNumCtx        = {2048,    512,  1 << 16};
     /*
      * max_tool_rounds:      rounds of tool calls per question before the model is told to answer with what it
      *                       has.
@@ -119,10 +129,8 @@ struct ChatAgentConfig {
     static constexpr NumberDefault<size_t>   kKbMaxPassages      = {6,       1,    100};
     static constexpr NumberDefault<size_t>   kKbMaxResultChars   = {4000,    500,  200000};
 
-    // A message with one of these words asks for the internet, which is then searched before the knowledge base.
-    static constexpr const char* kInternetWords[]  = {"internet", "online", "wikipedia", "google"};
-    // NOTE: "web" alone is too common ("web app"): it counts only after one of these ("the web", "na web").
-    static constexpr const char* kWordsBeforeWeb[] = {"the", "on", "na", "da", "pela"};
+    // The words that make a message ask for a search (the internet, the knowledge base) are in AgentSearchAction.hpp.
+
     /*
      * search_internet (scripts\websearch.py).
      *
@@ -136,132 +144,38 @@ struct ChatAgentConfig {
      * WARNING: tool output is capped at 16 KB, which is why web_max_result_chars stops at 12000.
      */
     static constexpr const char*             kWebSources[]       = {"duckduckgo", "bing", "wikipedia"};
-    static constexpr NumberDefault<int>      kWebPagesToRead     = {3,       0,    10};
-    static constexpr NumberDefault<size_t>   kWebMaxResultChars  = {6000,    1000, 12000};
+    static constexpr NumberDefault<int>      kWebPagesToRead     = {4,       2,    16};
+    static constexpr NumberDefault<size_t>   kWebMaxResultChars  = {24000,   1000, 72000};
 
-    /*
-     * Folders and files, relative to the program's folder. A settings file names them relative to the config
-     * folder, hence the ..\ in front there.
-     *
-     * scripts:   the search scripts.
-     * knowledge: the documents reader.py writes.
-     * rag index: the passage index the knowledge base search keeps of them.
-     * workspace: where write_file puts a file named without a full path, and the folder execute_code runs in,
-     *            so the files a script makes with a relative path land there too, not next to the program.
-     * life:      each agent's life (bio/EndocrineSystem.hpp), one file per agent; see LifeFile.
-     * avatar:    each agent's avatar (anim/Avatar.hpp), one folder per agent; see AvatarFolder.
-     *
-     * NOTE: writing a file anywhere outside the workspace asks the user first.
-     */
-    static constexpr const char* kScriptsDir   = "scripts";
-    static constexpr const char* kKnowledgeDir = "data\\knowledge";
-    static constexpr const char* kRagIndex     = "data\\rag\\knowledge.idx";
-    static constexpr const char* kWorkspaceDir = "workspace";
-    static constexpr const char* kLifeDir      = "data\\life";
-    static constexpr const char* kAvatarDir    = "data\\avatar";
+    // The folders and files (scripts, knowledge base, workspace, prompt files...) are in fs/AgentFileDependency.hpp.
+    // The words that make a message a file task (create, delete...) are in fs/AgentFileAction.hpp.
 
-    /*
-     * File tasks: a message with a word from each of these two lists asks to create, save or run a file
-     * ("create a python script in C:\tools", "crie um arquivo na pasta"). The search tools are left out for it
-     * (in a task, for the whole run). An empty list turns this off.
-     *
-     * WARNING: a small model cannot control these operations by itself. Given the search tools, it searches
-     * the knowledge base, then the internet, before doing anything; without them it goes straight to
-     * write_file and execute_code.
-     */
-    static constexpr const char* kFileTaskActions[] = {
-        // Create / Write / Edit
-        "create", "write", "save", "make", "generate", "edit", "modify", "append", "mkdir",
-        "crie", "criar", "cria", "escreva", "escrever", "salve", "salvar", "gere", "gerar", "faça", "fazer",
-        "edite", "editar", "modifique", "modificar", "adicione", "adicionar",
-        // Delete / Remove / Clean
-        "delete", "remove", "erase", "del", "rm", "rmdir", "clean", "clear", "wipe",
-        "delete", "deletar", "apague", "apagar", "apaga", "exclua", "excluir", "exclui", "remova", "remover", "limpe", "limpar",
-        // Move / Rename / Copy / Read / List
-        "move", "rename", "copy", "list", "read", "show", "open", "run", "execute",
-        "mova", "mover", "renomeie", "renomear", "copie", "copiar", "liste", "listar", "leia", "ler", "mostre", "mostrar", "abra", "abrir", "rode", "rodar", "executar"};
-
-    static constexpr const char* kFileTaskObjects[] = {
-        // Files & Folders
-        "file", "files", "folder", "folders", "directory", "directories", "dir", "path", "workspace",
-        "arquivo", "arquivos", "pasta", "pastas", "diretório", "diretorio", "diretórios", "diretorios", "caminho",
-        // Code & Scripts
-        "script", "scripts", "program", "programa", "code", "código", "codigo",
-        // Common Extensions
-        "py", "ps1", "bat", "cmd", "sh", "txt", "md", "csv", "json", "xml", "yaml", "yml", "log", "ini", "cfg", "cpp", "h", "hpp", "js", "ts", "html", "css"};
-    /*
-     * A message with one of these words asks to delete a file. In such a message (in a task, for the whole run)
-     * write_file refuses to empty a file that exists and tells the model to call delete_file instead.
-     *
-     * WARNING: asked to delete a file, a small model "deletes" it with write_file and no content, which only
-     * empties it, then says it is gone. This list is what stops that.
-     *
-     * NOTE: "clean", "clear" and "limpe" are left out on purpose: emptying a file is what they ask.
-     */
-    static constexpr const char* kFileDeleteActions[] = {
-        "delete", "remove", "erase", "del", "rm", "rmdir", "wipe",
-        "deletar", "apague", "apagar", "apaga", "exclua", "excluir", "exclui", "remova", "remover"};
-    /*
-     * ...unless the message also has one of these words, or asks for the internet (internet_words): then it
-     * needs a search too, and the search tools stay.
-     *
-     * WARNING: do not add "documents": it is in paths (C:\Users\me\Documents), so every file task there would
-     * keep the search tools.
-     */
-    static constexpr const char* kSearchWords[] = {
-        "search", "knowledge", "pesquise", "pesquisar", "pesquisa", "busque", "buscar", "procure", "procurar",
-        "conhecimento"};
-
-    // The prompt files, relative to the config folder; config\defaults\ has their factory copies.
-    static constexpr const char* kSystemPromptFile     = "system_prompt.txt";
-    static constexpr const char* kAutonomousPromptFile = "autonomous_prompt.txt";
     /*
      * Used only when config\system_prompt.txt and its copy in config\defaults\ are both missing.
      *
      * NOTE: the real directives are in those files. Edit them there: no rebuild needed.
+     * 
+     * Making a litte more open to avoid to much guardrails.
      */
     static constexpr const char* kFallbackSystemPrompt =
-        "You are a helpful assistant running on the user's Windows machine.\n"
         "Use a tool only when the message needs it: write_file to create or save a file, delete_file to delete\n"
         "one, execute_code to run something on this machine, search_knowledge_base and search_internet for\n"
-        "questions about facts.\n"
-        "Never invent quotes, sources, numbers or events.\n";
+        "questions about facts.\n";
     // Added to the system prompt in autonomous mode. As above: the real one is config\autonomous_prompt.txt.
     static constexpr const char* kFallbackAutonomousPrompt =
         "Autonomous mode:\n"
         "You are working alone on a goal the user gave you, and nobody answers questions. In each step, take\n"
         "the next action with the tool the goal needs. When the goal is done, or cannot be done, call finish\n"
         "with the result.\n";
+    // Agent control's whole system prompt (AgentControl.hpp). As above: the real one is config\control_prompt.txt.
+    static constexpr const char* kFallbackControlPrompt =
+        "Computer control mode:\n"
+        "You work the user's computer for them, on its screen, toward the goal they gave you. See the screen with\n"
+        "screenshot, act with click, move_mouse, drag, scroll, type_text and press_keys. Positions are x and y from\n"
+        "0 to 1000 on the last screenshot. Start with screenshot, check each action on the screen it returns, and\n"
+        "call listen to ask the user what only they know. When the goal is done, or cannot be done, call finish.\n";
 
-    // What the model reads about each tool.
-    static constexpr const char* kToolWriteFile =
-        "Creates or replaces a text file with the content given, creating its folders, and returns its full path. "
-        "Use it to create or save a script, a program, a text or any other file. It does not run anything. A path "
-        "without a folder puts the file in the workspace folder. Writing outside the workspace folder, or a script "
-        "with code that could do harm, happens only if the user allows it.";
-    static constexpr const char* kToolDeleteFile =
-        "Deletes one file, or an empty folder. Use it when the user asks to delete, remove or erase a file. "
-        "write_file cannot delete a file. A path without a folder is a file in the workspace folder. It happens "
-        "only if the user allows it.";
-    static constexpr const char* kToolExecuteCode =
-        "Runs code or a command on the local Windows machine now and returns its exit code, stdout and stderr. "
-        "It does not save the code: to create a file, use write_file. To run a saved file, give the command that "
-        "runs it, such as: python hello.py. Languages: python, powershell, cmd. It runs in the workspace folder. Limits: 10 s, 512 MB, no stdin, output capped at 16 KB per stream. Code that deletes or "
-        "writes files, installs software, changes settings or uses the network runs only if the user allows it.";
-    static constexpr const char* kToolSearchKnowledgeBase =
-        "Searches all the documents the user saved and returns the few passages that best match, "
-        "each with its document name and page. Use it for questions about facts, people, events or the user's "
-        "documents, before search_internet unless the user asked for the internet. Not for creating or running "
-        "files, and not for greetings or small talk.";
-    static constexpr const char* kToolSearchInternet =
-        "Searches the web and returns the best results: title, address, date when known, and the text of the top "
-        "pages that is about the query. Pages can be old: check the date before calling a value current. Call it "
-        "directly when the user asks to search the internet, the web, online or Wikipedia; otherwise only after "
-        "search_knowledge_base found nothing on the subject. Not for creating or running files.";
-    // Autonomous mode only.
-    static constexpr const char* kToolFinish =
-        "Ends the task. Call it once, when the goal is done or cannot be done. The summary is all the user "
-        "reads: put the result itself in it and what was done.";
+    // What the model reads about each tool is in AgentToolDescriptions.hpp.
 
     /*
      * ---- The settings ----
@@ -275,36 +189,40 @@ struct ChatAgentConfig {
     int         num_predict          = kNumPredict.value;
     std::string embed_model          = kEmbedModel;
     int         embed_num_ctx        = kEmbedNumCtx.value;
+    std::string control_model        = kControlModel;
     int         max_tool_rounds      = kMaxToolRounds.value;
     unsigned    code_timeout_ms      = kCodeTimeoutMs.value;
     int         autonomous_max_steps = kAutonomousMaxSteps.value;
 
-    std::string scripts_dir         = Folder(fileSystem.RelativePathToOSPath(kScriptsDir));
-    std::string knowledge_dir       = Folder(fileSystem.RelativePathToOSPath(kKnowledgeDir));
-    std::string rag_index           = fileSystem.RelativePathToOSPath(kRagIndex).u8string();
+    std::string scripts_dir         = Folder(fileSystem.RelativePathToOSPath(AgentFileDependency::ScriptsDir));
+    std::string knowledge_dir       = Folder(fileSystem.RelativePathToOSPath(AgentFileDependency::KnowledgeDir));
+    std::string rag_index           = fileSystem.RelativePathToOSPath(AgentFileDependency::RagIndex).u8string();
     size_t      kb_max_passages     = kKbMaxPassages.value;
     size_t      kb_max_result_chars = kKbMaxResultChars.value;
 
-    std::vector<std::string> internet_words       = Words(kInternetWords);
-    std::vector<std::string> words_before_web     = Words(kWordsBeforeWeb);
+    std::vector<std::string> internet_words       = Words(AgentSearchAction::InternetWords);
+    std::vector<std::string> words_before_web     = Words(AgentSearchAction::WordsBeforeWeb);
     std::vector<std::string> web_sources          = Words(kWebSources);
     int                      web_pages_to_read    = kWebPagesToRead.value;
     size_t                   web_max_result_chars = kWebMaxResultChars.value;
 
-    std::string              workspace_dir       = Folder(fileSystem.RelativePathToOSPath(kWorkspaceDir));
-    std::vector<std::string> file_task_actions   = Words(kFileTaskActions);
-    std::vector<std::string> file_task_objects   = Words(kFileTaskObjects);
-    std::vector<std::string> file_delete_actions = Words(kFileDeleteActions);
-    std::vector<std::string> search_words        = Words(kSearchWords);
+    std::string              workspace_dir       = Folder(fileSystem.RelativePathToOSPath(AgentFileDependency::WorkspaceDir));
+    std::vector<std::string> file_task_actions   = Words(AgentFileAction::Tasks);
+    std::vector<std::string> file_task_objects   = Words(AgentFileAction::TaskObjects);
+    std::vector<std::string> file_delete_actions = Words(AgentFileAction::DeleteActions);
+    std::vector<std::string> search_words        = Words(AgentSearchAction::SearchWords);
 
     std::string system_prompt              = kFallbackSystemPrompt;
     std::string autonomous_prompt          = kFallbackAutonomousPrompt;
-    std::string tool_write_file            = kToolWriteFile;
-    std::string tool_delete_file           = kToolDeleteFile;
-    std::string tool_execute_code          = kToolExecuteCode;
-    std::string tool_search_knowledge_base = kToolSearchKnowledgeBase;
-    std::string tool_search_internet       = kToolSearchInternet;
-    std::string tool_finish                = kToolFinish;
+    std::string control_prompt             = kFallbackControlPrompt;
+    std::string tool_write_file           = AgentToolDescriptions::AgWriteFile;
+    std::string tool_delete_file           = AgentToolDescriptions::AgDeleteFile;
+    std::string tool_execute_code          = AgentToolDescriptions::AgExecuteCode;
+    std::string tool_search_knowledge_base = AgentToolDescriptions::AgSearchKnowledgeBase;
+    std::string tool_search_internet       = AgentToolDescriptions::AgSearchInternet;
+    std::string tool_finish                = AgentToolDescriptions::AgFinish;
+
+    bool        use_model_crutch           = AgentToolDescriptions::AgUseModelCrutch;
 
     // Which files Load() read, and anything in them it could not use. Shown in the activity log at startup.
     std::vector<std::string> notes;
@@ -341,16 +259,18 @@ struct ChatAgentConfig {
 
         std::string     summary;
         PromptFiles     prompt_files;
-        const fs::path  settings_path = dir / "settings.txt";
+        const fs::path  settings_path = dir / AgentFileDependency::Settings;
         if (config.ReadSettings(settings_path, dir, prompt_files)) {
             summary = "Settings from " + settings_path.u8string();
-        } else {
+        } 
+        else {
             summary = "No " + settings_path.u8string() + ": built-in settings";
         }
         // This computer's values take the place of settings.txt's...
         if (config.ReadSettings(fs::u8path(config.machine_settings), dir, prompt_files)) {
             summary += "; this computer's (" + config.machine_name + ") from " + config.machine_settings;
-        } else {
+        } 
+        else {
             summary += "; none saved for this computer (" + config.machine_name + ")";
         }
         // ...and an agent's own take the place of both.
@@ -367,13 +287,18 @@ struct ChatAgentConfig {
             config.notes.push_back("Settings: num_predict must be smaller than num_ctx; using num_ctx / 4.");
             config.num_predict = config.num_ctx / 4;
         }
+        if (!config.use_model_crutch) {
+            config.notes.push_back("use_model_crutch = false: the word lists do not steer the tools; the model "
+                                   "chooses them by itself.");
+        }
 
         std::string text;
         fs::path    from;
         if (ReadPromptFile(dir, prompt_files.system, text, from)) {
             config.system_prompt = text;
             summary += "; system prompt from " + from.u8string();
-        } else {
+        } 
+        else {
             summary += "; no system prompt at " + Resolve(dir, prompt_files.system).u8string() + " nor in " +
                        DefaultsFolder().u8string() + ": the short built-in one (restore_config.exe writes the files)";
         }
@@ -383,10 +308,22 @@ struct ChatAgentConfig {
             if (from != Resolve(dir, prompt_files.autonomous)) {
                 config.notes.push_back("Autonomous prompt from " + from.u8string());
             }
-        } else {
+        } 
+        else {
             config.notes.push_back("No autonomous prompt at " + Resolve(dir, prompt_files.autonomous).u8string() +
                                    " nor in " + DefaultsFolder().u8string() + ": agent.exe --auto and Run task use "
                                    "the short built-in one.");
+        }
+        // The same for Agent control's.
+        if (ReadPromptFile(dir, prompt_files.control, text, from)) {
+            config.control_prompt = text;
+            if (from != Resolve(dir, prompt_files.control)) {
+                config.notes.push_back("Agent control prompt from " + from.u8string());
+            }
+        } else {
+            config.notes.push_back("No Agent control prompt at " + Resolve(dir, prompt_files.control).u8string() +
+                                   " nor in " + DefaultsFolder().u8string() + ": Agent control uses the short "
+                                   "built-in one.");
         }
         // An agent made in the window learns its name and its instructions, after the general rules.
         if (!config.agent_file.empty()) {
@@ -462,7 +399,8 @@ struct ChatAgentConfig {
      * NOTE: by name, as the agents are told apart in the window: a renamed agent starts a new life.
      */
     std::filesystem::path LifeFile() const {
-        return fileSystem.RelativePathToOSPath(kLifeDir) / std::filesystem::u8path(AgentFileStem(agent_name) + ".txt");
+        return fileSystem.RelativePathToOSPath(AgentFileDependency::LifeDir) /
+               std::filesystem::u8path(AgentFileStem(agent_name) + ".txt");
     }
 
     /*
@@ -474,7 +412,8 @@ struct ChatAgentConfig {
     std::filesystem::path AvatarFolder() const { return AvatarFolderOf(agent_name); }
 
     static std::filesystem::path AvatarFolderOf(const std::string& agent_name) {
-        return fileSystem.RelativePathToOSPath(kAvatarDir) / std::filesystem::u8path(AgentFileStem(agent_name));
+        return fileSystem.RelativePathToOSPath(AgentFileDependency::AvatarDir) /
+               std::filesystem::u8path(AgentFileStem(agent_name));
     }
 
     // An agent's name as its files are named: SafeFileName, or "agent" when nothing of it is left.
@@ -547,18 +486,30 @@ struct ChatAgentConfig {
                "max_tool_rounds = " << d.max_tool_rounds << "\n"
                "# Longest run of execute_code and of the search scripts, in milliseconds.\n"
                "code_timeout_ms = " << d.code_timeout_ms << "\n"
+               "# true: the word lists below (file_task_actions ... words_before_web) steer the tools, for a small model\n"
+               "# that cannot choose them alone: a file task hides the searches, a request to delete stops write_file from\n"
+               "# emptying a file, a request for the internet searches it first. false: the lists are not used and the\n"
+               "# model chooses its tools by itself, for a model that does that well.\n"
+               "use_model_crutch = " << (d.use_model_crutch ? "true" : "false") << "\n"
                "\n"
                "# --- Autonomous mode (agent.exe --auto \"goal\", or Run task in the window) ---\n"
                "# Most steps one goal may take. Each step is up to max_tool_rounds rounds of tool calls and a note; on a\n"
                "# slow machine a step takes about a minute.\n"
                "autonomous_max_steps = " << d.autonomous_max_steps << "\n"
                "# Instructions added to the system prompt in this mode.\n"
-               "autonomous_prompt_file = " << kAutonomousPromptFile << "\n"
+               "autonomous_prompt_file = " << AgentFileDependency::AutonomousPromptFile << "\n"
+               "\n"
+               "# --- Agent control (the window's Control button: the agent works this computer on its screen) ---\n"
+               "# The model it uses needs Ollama's 'vision' and 'tools' capabilities (ollama show <model>). Each step is\n"
+               "# Run task's: autonomous_max_steps and max_tool_rounds above bound it too.\n"
+               "control_model = " << d.control_model << "\n"
+               "# Its whole system prompt: how to work the screen.\n"
+               "control_prompt_file = " << AgentFileDependency::ControlPromptFile << "\n"
                "\n"
                "# --- Folders and files ---\n"
-               "scripts_dir = ..\\" << kScriptsDir << "\n"
-               "knowledge_dir = ..\\" << kKnowledgeDir << "\n"
-               "rag_index = ..\\" << kRagIndex << "\n"
+               "scripts_dir = ..\\" << AgentFileDependency::ScriptsDir << "\n"
+               "knowledge_dir = ..\\" << AgentFileDependency::KnowledgeDir << "\n"
+               "rag_index = ..\\" << AgentFileDependency::RagIndex << "\n"
                "# What one knowledge base search may put in the context.\n"
                "kb_max_passages = " << d.kb_max_passages << "\n"
                "kb_max_result_chars = " << d.kb_max_result_chars << "\n"
@@ -566,7 +517,7 @@ struct ChatAgentConfig {
                "# --- Files and code ---\n"
                "# Where write_file puts a file given without a full path, and the folder execute_code runs in, so the\n"
                "# files a script makes land there too. Writing a file anywhere else asks you first.\n"
-               "workspace_dir = ..\\" << kWorkspaceDir << "\n"
+               "workspace_dir = ..\\" << AgentFileDependency::WorkspaceDir << "\n"
                "# A message with a word from each of these two lists asks to create, save or run a file (\"create a python\n"
                "# script in C:\\tools\", \"crie um arquivo\"): the searches are left out for it (in a task, for the whole run),\n"
                "# so the model goes straight to write_file and execute_code instead of searching first. Leave a list empty\n"
@@ -581,7 +532,7 @@ struct ChatAgentConfig {
                "\n"
                "# --- Text the model reads ---\n"
                "# The directives: which tool for which request and how to answer. Factory copies in defaults\\.\n"
-               "system_prompt_file = " << kSystemPromptFile << "\n"
+               "system_prompt_file = " << AgentFileDependency::SystemPromptFile << "\n"
                "\n"
                "# A message containing one of these words asks for the internet, which is then searched before the knowledge base.\n"
                "internet_words = " << JoinWords(d.internet_words) << "\n"
@@ -713,8 +664,9 @@ struct ChatAgentConfig {
 private:
     // The prompt files settings.txt names, relative to the config folder.
     struct PromptFiles {
-        std::string system      = kSystemPromptFile;
-        std::string autonomous  = kAutonomousPromptFile;
+        std::string system      = AgentFileDependency::SystemPromptFile;
+        std::string autonomous  = AgentFileDependency::AutonomousPromptFile;
+        std::string control     = AgentFileDependency::ControlPromptFile;
     };
 
     /*
@@ -840,6 +792,8 @@ private:
             model = value;
         } else if (key == "embed_model") {
             embed_model = value;
+        } else if (key == "control_model") {
+            control_model = value;
         } else if (key == "num_ctx") {
             return SetNumber(value, kNumCtx, num_ctx);
         } else if (key == "num_predict") {
@@ -876,6 +830,8 @@ private:
             prompt_files.system = value;
         } else if (key == "autonomous_prompt_file") {
             prompt_files.autonomous = value;
+        } else if (key == "control_prompt_file") {
+            prompt_files.control = value;
         } else if (key == "internet_words") {
             internet_words = WordList(value);
         } else if (key == "words_before_web") {
@@ -898,6 +854,8 @@ private:
             tool_search_internet = value;
         } else if (key == "tool_finish") {
             tool_finish = value;
+        } else if (key == "use_model_crutch") {
+            return SetBool(value, use_model_crutch);
         } else {
             return "unknown setting '" + key + "'";
         }
@@ -918,6 +876,20 @@ private:
                    std::to_string(range.max) + ")";
         }
         out = static_cast<Number>(n);
+        return {};
+    }
+
+    // true or false; yes / no, on / off and 1 / 0 too, in any case.
+    static std::string SetBool(const std::string& value, bool& out) {
+        std::string v = value;
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (v == "true" || v == "yes" || v == "on" || v == "1") {
+            out = true;
+        } else if (v == "false" || v == "no" || v == "off" || v == "0") {
+            out = false;
+        } else {
+            return "'" + value + "' is not true or false";
+        }
         return {};
     }
 
@@ -944,7 +916,7 @@ private:
         return words;
     }
 
-    // A list of built-in defaults, kInternetWords for one, as the vector its setting holds.
+    // A list of built-in defaults, AgentSearchAction::InternetWords for one, as the vector its setting holds.
     template <size_t N>
     static std::vector<std::string> Words(const char* const (&words)[N]) {
         return std::vector<std::string>(words, words + N);

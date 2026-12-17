@@ -54,12 +54,13 @@ int Restore(bool ask) {
     const fs::path dir     = fileSystem.RelativePathToOSPath("config");
     const fs::path machine = ChatAgentConfig::MachineSettingsPath();
     const fs::path backup  = ChatAgentConfig::BackupFolder();
-    std::vector<DefaultFile> files = {{"settings.txt", ChatAgentConfig::DefaultSettingsText()}};
+    std::vector<DefaultFile> files = {{AgentFileDependency::Settings, ChatAgentConfig::DefaultSettingsText()}};
     std::string plan = "Restores the agent's configuration in " + dir.u8string() + " to the defaults:\n"
                        "  writes settings.txt\n";
     const DefaultFile prompts[] = {
-        {ChatAgentConfig::kSystemPromptFile,     ChatAgentConfig::kFallbackSystemPrompt},
-        {ChatAgentConfig::kAutonomousPromptFile, ChatAgentConfig::kFallbackAutonomousPrompt},
+        {AgentFileDependency::SystemPromptFile,     ChatAgentConfig::kFallbackSystemPrompt},
+        {AgentFileDependency::AutonomousPromptFile, ChatAgentConfig::kFallbackAutonomousPrompt},
+        {AgentFileDependency::ControlPromptFile,    ChatAgentConfig::kFallbackControlPrompt},
     };
     for (const DefaultFile& prompt : prompts) {
         std::string text;

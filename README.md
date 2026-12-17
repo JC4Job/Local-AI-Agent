@@ -4,11 +4,13 @@
 
 A native **C++17 AI assistant for Windows**, powered by models served through **Ollama**. Chat through a desktop window or the command line, search a local document collection, retrieve information from the web, and create or execute scripts on your computer.
 
+The desktop window is also built for people who cannot use a mouse and keyboard, or find them hard to use. **Speak** turns what you say into your message. **Control** gives a goal, typed or spoken, to an agent that works the computer's screen for you. It looks at the screen, clicks, types, and asks you questions aloud until the goal is done.
+
 The default assistant is **Sof_IA** (Sofia). The desktop interface also supports additional agents with their own names, models, instructions, and conversations.
 
 In the desktop interface, each agent also has a simulated **body**: seven hormones react to how its work goes, settle over time, and add up to one of six life states. The state adjusts the tone note and sampling temperature of the agent's next model request, and a **3D avatar** beside the conversation plays an animation for that state.
 
-The application implements its own tool-calling harness, retrieval index, execution layer, endocrine simulation, animation system, 3D renderer, and GUI integration. Model inference runs in Ollama; PDF extraction and web search use Python helpers.
+The application implements its own tool-calling harness, retrieval index, execution layer, screen capture and input layer, speech input, endocrine simulation, animation system, 3D renderer, and GUI integration. Model inference runs in Ollama; dictation uses Windows' own speech recognition; PDF extraction and web search use Python helpers.
 
 ## Contents
 
@@ -16,6 +18,7 @@ The application implements its own tool-calling harness, retrieval index, execut
 - [Requirements](#requirements)
 - [Build and first run](#build-and-first-run)
 - [Usage](#usage)
+- [Voice input and Agent control](#voice-input-and-agent-control)
 - [Knowledge base and PDF ingestion](#knowledge-base-and-pdf-ingestion)
 - [Agent body: hormones and life states](#agent-body-hormones-and-life-states)
 - [Avatars, animation, and 3D models](#avatars-animation-and-3d-models)
@@ -35,6 +38,8 @@ The application implements its own tool-calling harness, retrieval index, execut
 - **Streaming replies:** display model output as it arrives, with tool activity and cancellation support.
 - **Multiple agent tabs:** independent conversations and worker threads, with persistent agent definitions.
 - **Autonomous tasks:** work through a goal over several steps, with completion, repetition, failure, and step-limit checks.
+- **Agent control:** in the desktop window, a vision model works the computer's screen on a goal. It takes screenshots, moves the mouse, clicks, drags, scrolls, types text, and presses keys. It can ask you a question aloud and hear your answer. Moving the mouse or pressing a key takes the computer back.
+- **Voice input:** Windows dictation writes what you say into the message box, and can send it as soon as you stop talking. A goal for Agent control can be spoken too.
 - **Document retrieval:** BM25 keyword search combined with embedding similarity using reciprocal rank fusion.
 - **Incremental indexing:** reuse unchanged passages and embeddings, with a persistent binary index and resumable embedding generation.
 - **PDF ingestion:** extract text into JSON; optional Portuguese/English OCR.
@@ -54,6 +59,9 @@ The application implements its own tool-calling harness, retrieval index, execut
 | [Ollama](https://ollama.com/) | Serves the chat model and optional embedding model, on this computer or another reachable host. |
 | Chat model with tool support | Required for document search, web search, file creation, and execution. The committed settings select `llama3.2`. |
 | `bge-m3` | Embedding model selected by the committed configuration. Optional when using keyword-only retrieval. |
+| Model with vision and tool support | Required only for **Control** (Agent control). The committed settings select `qwen3-vl:4b-instruct` (`control_model`). |
+| Microphone, and Windows **Online speech recognition** turned on | Required only for **Speak** and for Agent control's `listen` tool. Windows performs dictation online, so what you say is sent to Microsoft. Turn it on in *Settings > Privacy & security > Speech*. The application never changes this setting. |
+| Windows speech language | Dictation uses Windows' speech language (*Settings > Time & language > Speech*). The language needs its speech recognizer installed. |
 | Python 3, available as `python` on `PATH` | Web search, PDF ingestion, Python execution, and Python syntax checks. Native document retrieval itself runs in C++. |
 | [PyMuPDF](https://pymupdf.readthedocs.io/) | Required by `scripts/reader.py` for PDF extraction. |
 | Tesseract with `por` and `eng` language data | Required only for `reader.py --ocr`. |
@@ -69,7 +77,7 @@ Memory and inference speed depend on the model, quantization, context window, an
 - [nlohmann/json](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-nlohmann-json) headers in the compiler's include path.
 - Git to clone the repository.
 
-Dear ImGui is included in [`third_party/imgui`](third_party/imgui). The build links Windows system libraries and statically links the GCC runtime; it does not bundle Ollama, models, Python, PyMuPDF, or Tesseract.
+Dear ImGui is included in [`third_party/imgui`](third_party/imgui). The build links Windows system libraries and statically links the GCC runtime; it does not bundle Ollama, models, Python, PyMuPDF, or Tesseract. The GUI also links `windowscodecs` (WIC, which encodes screenshots as PNG), `runtimeobject` (WinRT, for speech recognition), and `ole32`. All three come with MSYS2's UCRT64 GCC.
 
 ## Build and first run
 
@@ -131,6 +139,15 @@ ollama show llama3.2
 
 Check the model's reported capabilities for tool support. For a remote endpoint, install the models on that server; pulling models into an unrelated local Ollama instance will not make them available remotely.
 
+For **Control** (Agent control), also install the vision model:
+
+```powershell
+ollama pull qwen3-vl:4b-instruct
+ollama show qwen3-vl:4b-instruct
+```
+
+The download is about 3 GB. `ollama show` must list both `vision` and `tools` under *Capabilities*. Any other model with both capabilities can be chosen with `control_model`, for example `gemma4:12b`, which is larger and slower. A text-only model such as `llama3.2` receives the screenshots but cannot see them. `run.ps1` neither checks nor warms up `control_model`, so the first Control run waits while Ollama loads it.
+
 ### 5. Build
 
 ```powershell
@@ -184,9 +201,12 @@ To change the warm-up keep-alive duration:
 | **Send** / **Enter** | Send one chat message. |
 | **Ctrl+Enter** | Insert a newline in the input. |
 | **Run task** | Treat the input as an autonomous goal. |
-| **Stop** | Cancel generation or an autonomous run. A running tool may finish or reach its own timeout first. |
+| **Control** | Give the input to [Agent control](#agent-control), which works this computer's screen on it. With the input empty, say the goal: it is sent as soon as you stop talking. |
+| **Speak** | Write what you say into the input ([Speak](#speak-dictation-into-the-message-box)). While the microphone is on, the button shows **Wait...**, **Speak now** (green), **Hearing...**, or **Writing...**; clicking it then stops listening. |
+| **Send what I say** | Send what **Speak** heard as soon as you stop talking, without Enter or a click. |
+| **Stop** | Cancel generation, an autonomous run, or an Agent control run. A running tool may finish or reach its own timeout first. |
 | **New chat** | Clear the current chat, search cache, and displayed history; refresh the document index on the next search. |
-| **Settings** | Change the selected agent's model, limits, and supported settings. |
+| **Settings** | Change the selected agent's model, **Agent control model**, limits, and supported settings. |
 | **+** | Create an agent with a name, model, and instructions. |
 | **Delete agent** | Remove a custom agent definition after backing it up. |
 | **Copy** / text selection | Copy a reply or selected text. |
@@ -202,7 +222,7 @@ Each tab also shows:
 
 See [Agent body](#agent-body-hormones-and-life-states) and [Avatars](#avatars-animation-and-3d-models) for details.
 
-Agent definitions and their lives reopen at startup. **Conversations are held in memory and are not restored after restarting.** Each tab's chat and autonomous task agent have separate conversation state, even though their messages appear in the same tab.
+Agent definitions and their lives reopen at startup. **Conversations are held in memory and are not restored after restarting.** Each tab's chat, autonomous task agent, and Agent control have separate conversation state, even though their messages appear in the same tab.
 
 Multiple tabs can work concurrently, but actual model concurrency and loading behavior depend on Ollama and available resources.
 
@@ -267,9 +287,97 @@ Defined in [`ChatAgent::RegisterTools()`](src/agent/ChatAgent.hpp) and the [`Aut
 | `execute_code` | `language`, `code` | Execute Python, PowerShell, or CMD and return exit status, elapsed time, stdout, and stderr. |
 | `search_knowledge_base` | `query` | Retrieve source-labeled passages through the native RAG index. |
 | `search_internet` | `query` | Run the Python web search helper. |
-| `finish` | `summary` | End an autonomous task with its result. Available only in autonomous mode. |
+| `finish` | `summary` | End an autonomous task with its result. Available only in autonomous mode and Agent control. |
 
 `write_file` saves content; it does not execute it. `execute_code` uses a temporary script and does not preserve the submitted code as a user file. To save and run a script, the agent must use both tools.
+
+Agent control uses a different set: the screen tools, `listen`, and `finish`, with the five tools above hidden. See [Agent control tools](#agent-control-tools).
+
+## Voice input and Agent control
+
+These two features are only in the desktop window. They are for people who cannot use a mouse and keyboard, or find them hard to use. Both run on Windows APIs and need nothing beyond Windows, Ollama, and the models.
+
+### Speak: dictation into the message box
+
+**Speak** turns on the microphone. What you say is written into the message box, where you can correct it before sending.
+
+1. Click **Speak**. The button shows **Wait...** while Windows prepares, then **Speak now** in green: start talking.
+2. While you talk it shows **Hearing...**, then **Writing...** while Windows turns the words into text.
+3. Listening ends after 2 seconds of silence. Short pauses between phrases do not end it, so a slow speaker's message stays whole. If you say nothing for 10 seconds, it stops with no text.
+4. The text is added to the box. With **Send what I say** checked, it is sent at once as a chat message. That does not happen while the agent is working.
+
+Clicking the button while it listens stops listening. Speak runs on its own thread, so you can dictate your next message while the agent works. The tab has one microphone: Speak is disabled during an Agent control run, whose `listen` tool uses it.
+
+Dictation is free text in Windows' speech language, punctuated by Windows. When it fails, the reason appears in the conversation as an error starting with `Speak:`. See [Troubleshooting](#troubleshooting).
+
+**Privacy:** Windows performs this dictation online. Audio goes to Microsoft, and Windows refuses dictation until **Online speech recognition** is on in *Settings > Privacy & security > Speech*. The application does not turn that on. Whatever the microphone hears is taken as your words, including a television or another person in the room.
+
+### Agent control
+
+**Control** hands the goal in the message box to an agent that works the computer for you. It uses the screen as a person would, one action at a time: it looks, acts, looks at the result, and goes on until the goal is done. Examples:
+
+- `Open Notepad and write a shopping list: rice, beans, coffee.`
+- `Open the Downloads folder and sort the files by date.`
+- With the box empty, click **Control** and say the goal. It is sent when you stop talking.
+
+What happens during a run:
+
+1. The window minimizes so the agent neither sees it nor clicks it.
+2. The model takes a screenshot and decides on one action. Every action answers with a new screenshot, so the model checks what each action did.
+3. When it needs something only you know or must decide, such as a name, a choice, or a password, it calls `listen`. The window comes back above the other windows, showing the question under *"<agent> asks you: say your answer"*. Speak the answer when the **Speak** button says **Speak now**. The window minimizes again afterward. The prompt tells the model never to guess a password.
+4. The run ends when the model calls `finish`. It also ends when it stalls or reaches `autonomous_max_steps`, when you press **Stop**, or when you take the computer back. The window returns, and the result appears as *"Agent control: <outcome>"*.
+
+**Take the computer back by moving the mouse or pressing a key.** The next screen action is refused and the run ends as *Stopped*, with the summary starting *"You used the mouse or the keyboard, so the agent let go of the computer."* Any physical input counts, even a small nudge of the mouse, so keep your hands off the mouse and keyboard while it works.
+
+Each step is a Run task step (see [Autonomous tasks](#autonomous-tasks)): up to `max_tool_rounds` rounds of tool calls, and at most `autonomous_max_steps` steps. Every action that worked is added to the task's list of what is done. The next step's message repeats that list, so the model does not redo work. Actions also report the `did` feeling to the agent's body. Like a task, a run reports `goal_given` when it starts, and `goal_done`, `goal_missed`, `stopped`, or `no_reply` when it ends. Refused actions and screenshots report no feeling.
+
+The run uses its own conversation and settings, derived from the tab's agent:
+
+| Item | Agent control's value |
+| --- | --- |
+| Model | `control_model` (Settings > **Agent control model**) |
+| System prompt | [`config/control_prompt.txt`](config/control_prompt.txt) alone: no system prompt, autonomous prompt, or agent instructions |
+| Tools | The eight below, plus `finish` |
+| Word-list routing | Off (`use_model_crutch = false`) |
+| Steps and context | The agent's `autonomous_max_steps`, `max_tool_rounds`, `num_ctx`, and `num_predict` |
+
+#### Agent control tools
+
+Defined in [`AgentScreenBridge`](src/agent/AgentScreenBridge.hpp) and [`AgentVoiceBridge`](src/agent/AgentVoiceBridge.hpp), with the descriptions the model reads in [`AgentToolDescriptions.hpp`](src/agent/AgentToolDescriptions.hpp). Positions are `x` and `y` from 0 to 1000 across the last screenshot, where 0, 0 is the top-left corner. They map to the monitor's pixels whatever the picture's size.
+
+| Tool | Arguments | Behavior |
+| --- | --- | --- |
+| `screenshot` | none | Return the screen as a picture and say where the mouse pointer is, because the picture does not show it. |
+| `move_mouse` | `x`, `y` | Glide the pointer there without clicking, for tooltips and menus that open on hover. |
+| `click` | `x`, `y`, optional `button` (`left`, `right`, `middle`) and `clicks` (1–3) | Click; 2 is a double click. |
+| `drag` | `x`, `y`, `to_x`, `to_y` | Hold the left button, move, and release, to move windows, files, or sliders, or to select text. |
+| `scroll` | `x`, `y`, `direction` (`up`, `down`), optional `amount` (notches, default 3, at most 25) | Turn the mouse wheel over that point. |
+| `type_text` | `text` | Type the text into the focused field, in any language and whatever the keyboard layout. A line break presses Enter. The result names the window that received it. |
+| `press_keys` | `keys`, optional `count` (1–100) | Press keys by name, joined by `+`: `enter`, `tab`, `esc`, `ctrl+s`, `alt+tab`, `win`, `f5`, or one character. |
+| `listen` | `question` | Show the question, listen, and return *The user said: "..."*. If the user says nothing, it returns *The user said nothing in N seconds.* |
+
+Every action waits half a second for the screen to respond, then returns *what it did* and the new screenshot. Screenshots are PNG, scaled down to 1280 pixels on the longest side. Only the two most recent stay in the conversation, and each counts as about 1,500 tokens in the context budget. Older ones are removed from the history sent to the model.
+
+An action is refused, with a reason the model reads (*Not done: ...*), when:
+
+- No screenshot has been taken yet: positions would be guesses.
+- The user used the mouse or keyboard since the last tool. This ends the run, as described above.
+- A position is outside 0–1000, or a key name is unknown.
+- Windows refuses input because the screen is locked or a UAC prompt is showing.
+
+#### Model and speed
+
+The default, `qwen3-vl:4b-instruct`, is a 4-billion-parameter model with vision and tools: small enough for a laptop. It is slow there. In a test on a laptop CPU without a usable GPU, it took a screenshot, clicked the center of the right button on a 1920×1080 screen, and called `finish`. The run took 201 seconds, with 30 to 90 seconds per model call. On a GPU with enough memory for the model, it is much faster. A larger vision model may click more precisely and need fewer steps, at more time per step.
+
+#### Limits
+
+- Only the first monitor in Windows' order, usually the main one, is seen and controlled. Windows on other monitors are out of reach.
+- The window minimizes, but other windows stay where they are. Close or move anything the agent should not see before starting: screenshots go to the Ollama endpoint.
+- Windows ignores input sent to programs run as administrator unless the agent also runs as administrator. The action then reports success while nothing happens. Ctrl+Alt+Del cannot be sent.
+- Games and some remote-desktop programs read the keyboard directly and may miss characters from `type_text`. `press_keys` reaches them.
+- A monitor rotated to portrait is captured sideways.
+
+> **Warning:** Agent control acts with your Windows user rights, on your real screen. The keyboard reaches what `execute_code`'s confirmation checks guard: a terminal or the Run dialog runs any command typed into it, and no confirmation is asked for keys or clicks. The prompt tells the model not to buy, send, delete, or post anything the goal did not ask for, but a prompt is not a guarantee. Start a run only when you want the agent to use the computer, and stay where you can take it back.
 
 ## Knowledge base and PDF ingestion
 
@@ -410,9 +518,9 @@ Only time with the window open counts as lived. When a tab opens, the saved leve
 | Feeling key | Reported when | Cort. | Adr. | Mel. | Ser. | Dop. | Ins. | Test. |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `asked` | A chat message is sent. | +2 | +3 | −15 | 0 | +3 | 0 | 0 |
-| `goal_given` | **Run task** starts. | +5 | +10 | −20 | 0 | +6 | 0 | 0 |
+| `goal_given` | **Run task** or **Control** starts. | +5 | +10 | −20 | 0 | +6 | 0 | 0 |
 | `found` | A knowledge-base or internet search succeeds. | −1 | 0 | 0 | +1 | +3 | +6 | 0 |
-| `did` | `write_file` or `delete_file` succeeds, or `execute_code` exits with 0 without timing out. | −2 | 0 | 0 | +1 | +6 | 0 | +1 |
+| `did` | `write_file` or `delete_file` succeeds, `execute_code` exits with 0 without timing out, or an Agent control action or `listen` works. | −2 | 0 | 0 | +1 | +6 | 0 | +1 |
 | `failed` | A tool reports an error, a nonzero exit code, or a timeout; a search fails; or a written Python file fails the syntax check. | +8 | +12 | 0 | −1 | −4 | 0 | 0 |
 | `refused` | The user declines code, a file write, or a deletion. | +6 | +8 | 0 | −3 | −4 | 0 | 0 |
 | `repeated` | A tool call repeats one already made in the conversation. | +4 | +2 | 0 | 0 | −5 | 0 | 0 |
@@ -805,7 +913,7 @@ Paths supplied in settings files are relative to **`config/`**, including settin
 
 Manual file edits take effect after restarting. GUI Settings applies its supported fields to idle agents for the next message while retaining conversations. Endpoint, embedding-model name, directories, timeout, and tool-description changes require restarting.
 
-Life files (`data/life/`) and avatar folders (`data/avatar/`) are not part of this precedence. Their locations are fixed in code (`ChatAgentConfig::kLifeDir` and `kAvatarDir`), each is named after its agent, and avatar files are reread while the window is open. Paths inside avatar files, such as `model` in `model.txt`, are relative to the application folder, not to `config/`.
+Life files (`data/life/`) and avatar folders (`data/avatar/`) are not part of this precedence. Their locations are fixed in code (`AgentFileDependency::LifeDir` and `AvatarDir`, in `src/agent/fs/AgentFileDependency.hpp`), each is named after its agent, and avatar files are reread while the window is open. Paths inside avatar files, such as `model` in `model.txt`, are relative to the application folder, not to `config/`.
 
 ### Models and limits
 
@@ -822,7 +930,8 @@ These are the **committed `settings.txt` values**, before any overrides:
 | `num_predict` | `4096` | Maximum reply tokens; must be less than `num_ctx`. |
 | `max_tool_rounds` | `5` | Tool-call rounds per message; a round can contain several calls. |
 | `code_timeout_ms` | `10000` | Execution/search subprocess timeout in milliseconds. Does not govern chat or embedding HTTP timeouts. |
-| `autonomous_max_steps` | `10` | Maximum work steps per autonomous task. |
+| `autonomous_max_steps` | `10` | Maximum work steps per autonomous task or Agent control run. |
+| `control_model` | `qwen3-vl:4b-instruct` | Agent control's model; needs Ollama's `vision` and `tools` capabilities. Also the built-in/recovery default. Shown in GUI Settings as **Agent control model**. |
 | `kb_max_passages` | `6` | Maximum retrieved passages. |
 | `kb_max_result_chars` | `4000` | Native retrieval text budget. |
 | `web_sources` | `duckduckgo, bing, wikipedia` | Search source order. |
@@ -841,6 +950,8 @@ The harness reserves `num_predict` from `num_ctx` for the reply. When its approx
 | `workspace_dir` | `..\workspace` |
 | `system_prompt_file` | `system_prompt.txt` |
 | `autonomous_prompt_file` | `autonomous_prompt.txt` |
+| `control_prompt_file` | `control_prompt.txt`: Agent control's whole system prompt. |
+| `use_model_crutch` | `true`: the word lists below steer the tools, for a small model. `false`: they are not used and the model chooses its tools alone. |
 | `file_task_actions` | Comma-separated action words used to recognize file tasks. |
 | `file_task_objects` | Comma-separated file/object words used with action words. |
 | `search_words` | Words that keep search tools available even for a file task. |
@@ -855,7 +966,11 @@ File-task recognition requires a word from both action and object lists. Unless 
 
 For ordinary factual requests, C++ enforces knowledge-base-first ordering if the model attempts internet search too early. Explicit internet requests reverse the ordering. The prompt describes additional behavior; prompt instructions alone are not hard guarantees.
 
-The system and autonomous prompts live in [`config/system_prompt.txt`](config/system_prompt.txt) and [`config/autonomous_prompt.txt`](config/autonomous_prompt.txt). Missing or empty prompts fall back to matching files in [`config/defaults`](config/defaults), then to short built-in prompts.
+The system, autonomous, and Agent control prompts live in [`config/system_prompt.txt`](config/system_prompt.txt), [`config/autonomous_prompt.txt`](config/autonomous_prompt.txt), and [`config/control_prompt.txt`](config/control_prompt.txt). Missing or empty prompts fall back to matching files in [`config/defaults`](config/defaults), then to short built-in prompts. A startup note reports when the Agent control prompt came from either fallback.
+
+The control prompt tells the model to start with a screenshot, act once at a time and check each result, click a field before typing in it, and open programs with `win`, the program's name, and `enter`. It also tells the model to use `listen` for what only the user knows, never guess a password, and do nothing the goal did not ask for. Because it is the whole system prompt, a custom agent's instructions and name do not reach Agent control.
+
+The descriptions of the Agent control tools are compiled into [`AgentToolDescriptions.hpp`](src/agent/AgentToolDescriptions.hpp); unlike `tool_write_file` and the other `tool_*` keys, settings do not change them.
 
 ### Custom agent definitions
 
@@ -900,6 +1015,14 @@ flowchart TD
     Panel --> Avatar[Avatar and Animator]
     Panel --> Render[RenderSystem]
     Render --> DX11[RenderBackendDX11]
+    GUI --> Control[AgentControl]
+    Control --> Auto
+    Control --> Screen[AgentScreenBridge]
+    Control --> Voice[AgentVoiceBridge]
+    GUI -->|Speak| Voice
+    Screen --> Capture[ScreenCapturer and Img]
+    Screen --> Input[CursorCoordinator, ClickHandler, KeyboardHandler]
+    Voice --> Speech[SpeechRecognizer]
 ```
 
 A chat request enters `ChatAgent::Ask()`, which chooses tool visibility and initializes request state. `AgentHarness::ProcessPrompt()` sends messages and schemas to Ollama, dispatches returned tool calls sequentially, appends tool results, and asks the model to continue. It ends on a final reply, cancellation, a terminal tool, a failure, or the tool-round limit.
@@ -909,6 +1032,18 @@ A chat request enters `ChatAgent::Ask()`, which chooses tool visibility and init
 In the GUI, each `AgentTab` owns its agent's `EndocrineSystem` under the session mutex. The worker thread reports feelings and reads the mood for each request; the UI thread advances the body every frame (`Live`), draws a copy, and passes the life state to the tab's `AvatarPanel`. Avatars are read on a worker thread without GPU calls, uploaded on the UI thread, posed by the `Animator`, and recorded by `RenderSystem`. `gui_main.cpp` submits the frame's avatar passes with `renderSystem.EndFrame()` before Dear ImGui draws, so each picture appears in the frame that rendered it.
 
 The renderer follows Doom 3's split between a front end and an API backend. `RenderSystem` records API-neutral commands into a `CommandList`, and `RenderBackend` is an interface shaped like Vulkan. Direct3D 11 is its only implementation, because the window and Dear ImGui already use it.
+
+Agent control has three layers: the system, a bridge to the model, and the run.
+
+- **System layer** (`src/sys/`, `src/img/`). These are thin wrappers over Windows APIs that know nothing about models:
+  - DXGI Desktop Duplication captures a monitor.
+  - WIC encodes the picture as PNG.
+  - `SendInput` moves the mouse, clicks, and sends keys.
+  - The WinRT `SpeechRecognizer` takes dictation.
+- **Bridges** (`AgentScreenBridge`, `AgentVoiceBridge`). Each turns a system layer into tools that it registers on anything with `RegisterTool`, a `ChatAgent` or an `AgentHarness`. A tool returns `AgentHarness::ToolResult`, which carries text and base64 pictures; the harness sends the pictures in the message's `images` field.
+- **The run** (`AgentControl`). It is an `AutonomousAgent` whose model, prompt, and tools are replaced, and every tool call goes through it. It minimizes the GUI window around the run, restores the window for `listen`, records each action in the task log, and cancels the run when the screen bridge reports that the user took over.
+
+`AgentTab` owns one `AgentVoiceBridge` per tab, shared by **Speak** and Agent control's `listen`, and one `AgentControl`. Speak listens on a separate listener thread. Agent control runs on the tab's worker, like a task.
 
 ## Code reference
 
@@ -923,7 +1058,7 @@ The links below point to implementation files. Public interfaces are listed sepa
 | [`src/tools/restore_config.cpp`](src/tools/restore_config.cpp) | `main`, `Restore`, `AskToGoOn` | Back up configuration and restore defaults. |
 | [`src/tools/endocrine_sim.cpp`](src/tools/endocrine_sim.cpp) | `main`, `PrototypeScenarios`, `GoodChat`, `Task`, `Wait`, `ReadsBack` | Replay hormone scenarios and a paced session, and verify the life-file round trip. |
 | [`src/tools/avatar_render.cpp`](src/tools/avatar_render.cpp) | `main`, `WriteBMP` | Load an avatar and render frames offscreen to a `.bmp`, or list the model's parts. |
-| [`build.ps1`](build.ps1) | `-Clean` | Compile cached ImGui objects and build all five executables. |
+| [`build.ps1`](build.ps1) | `-Clean` | Compile cached ImGui objects and build all five executables. The GUI links `windowscodecs`, `runtimeobject`, and `ole32` for Agent control and Speak. |
 | [`run.ps1`](run.ps1) | `-KeepAlive` | Read effective default-agent model settings and warm up Ollama. |
 | [`package.ps1`](package.ps1) | `-NoData`, `-Zip` | Rebuild and assemble a relocatable distribution. |
 
@@ -937,7 +1072,9 @@ The links below point to implementation files. Public interfaces are listed sepa
 | [`AutonomousAgent.hpp` — `AutonomousAgent`](src/agent/AutonomousAgent.hpp) | `Run`, `Cancel`, `SetStepHandler`, `SetConfirmHandler`, `ApplySettings` | `Finish`, `Over`, `CheckMessage`, and `NextStep` manage completion, progress checks, and continuation prompts. |
 | [`ToolResultCache.hpp` — `ToolResultCache`](src/agent/ToolResultCache.hpp) | `MakeKey`, `Find`, `Store`, `Clear`, `Size` | LRU cache of up to 64 search results by default. Keys normalize word order, duplicate words, and ASCII case. |
 
-`ChatAgent` also exposes `SetStreamHandler`, `SetConfirmHandler`, `LastAsk`, `LastAskRepeats`, and `TaskLog` for front ends and task orchestration. `AgentHarness::PromptStats` reports tool-call count and model failure; `AutonomousAgent::Result` contains `outcome`, `steps`, and `summary`.
+`ChatAgent` also exposes `SetStreamHandler`, `SetConfirmHandler`, `LastAsk`, `LastAskRepeats`, and `TaskLog` for front ends and task orchestration. `HideTools` hides a set of tools from every request; `LogAction` adds a line to `TaskLog` for a tool registered from outside, and reports the `did` feeling. `AutonomousAgent::Chat` returns the agent it drives, so a wrapper such as `AgentControl` can register tools on it. `AgentHarness::PromptStats` reports tool-call count and model failure; `AutonomousAgent::Result` contains `outcome`, `steps`, and `summary`.
+
+A tool handler returns `AgentHarness::ToolResult`: `text`, and `images`, base64-encoded pictures for a vision model. A plain `std::string` converts to a `ToolResult` implicitly. The harness keeps pictures in the last two messages that have them (`kKeepPictures`), and removes them from older messages (`ForgetOldPictures`). Each picture counts as 1,500 tokens (`kTokensPerPicture`) in the context estimate.
 
 `Ask()`, `ContinueTask()`, `Run()`, and indexing are blocking operations. Do not call them concurrently on the same instance. Settings and handler changes are intended while idle; `Cancel()` is designed for another thread.
 
@@ -977,13 +1114,36 @@ The index stores source metadata, passage text, page bounds, embedding model, an
 
 `ExecutionResult` separates launch errors from the child's exit status and includes `stdout_str`, `stderr_str`, `timed_out`, `truncated`, and `elapsed_ms`. `ExecuteCommand()` invokes a process without inserting a shell; `ExecuteCode()` explicitly builds a shell/interpreter invocation.
 
+### Screen, input, and speech
+
+System layer: no model or agent types, usable on their own.
+
+| File / type | Main symbols | Responsibility |
+| --- | --- | --- |
+| [`SysScreenCapturer.hpp` — `ScreenCapturer`](src/sys/SysScreenCapturer.hpp) | `Init`, `Grab`, `MonitorRect`, `Shutdown` | One monitor's picture through DXGI Desktop Duplication, copied to a [`FrameData`](src/img/FrameData.hpp) in physical pixels. Monitors are counted across every GPU, and the device is created on the monitor's own GPU. Starts on the first `Grab`. |
+| [`Img.hpp`](src/img/Img.hpp) | `Img_EncodePNG`, `Img_Base64` | Encode a frame as PNG through WIC, scaled down to `max_side` with its shape kept, and base64 for Ollama's `images`. |
+| [`SysCursorCoordinator.hpp` — `CursorCoordinator`](src/sys/SysCursorCoordinator.hpp) | `NormalizedToPixel`, `PixelToNormalized`, `Position`, `MoveTo`, `MoveSmooth`, `SetMonitorRect` | Map the model's 0–1000 positions to virtual-desktop pixels and back, and move the pointer. |
+| [`SysClickHandler.hpp` — `ClickHandler`](src/sys/SysClickHandler.hpp) | `Click`, `Drag`, `Scroll`, `Button` | Mouse buttons and wheel through `SendInput`. Each action moves the pointer first. |
+| [`SysKeyboardHandler.hpp` — `KeyboardHandler`](src/sys/SysKeyboardHandler.hpp) | `Type`, `Press`, `Parse`, `KeyCode`, `Receiver` | Type UTF-8 text as Unicode characters, independent of the keyboard layout, and press named keys and combinations. `Receiver` names the foreground window. |
+| [`SysSpeechRecognizer.hpp` — `SpeechRecognizer`](src/sys/SysSpeechRecognizer.hpp) | `Init`, `Listen`, `Cancel`, `Now`, `Stage`, `Error`, `Language`, `Shutdown` | Windows dictation (`Windows.Media.SpeechRecognition`) through the WinRT ABI: one phrase per `Listen`. `Now` reports the stage for the UI, and `Error` gives a readable reason for failures. Works on any thread. |
+
+Bridges and the run:
+
+| File / type | Main symbols | Responsibility |
+| --- | --- | --- |
+| [`AgentScreenBridge.hpp` — `AgentScreenBridge`](src/agent/AgentScreenBridge.hpp) | `RegisterTools`, `UserActed`; internal `Look`, `Act`, `Ready`, `Check`, `DpiAware` | The seven screen tools. A thread-local per-monitor DPI awareness keeps clicks on target on scaled displays. The bridge refuses to act before a screenshot or after user input, which `GetLastInputInfo` detects. |
+| [`AgentVoiceBridge.hpp` — `AgentVoiceBridge`](src/agent/AgentVoiceBridge.hpp) | `Init`, `Hear`, `RegisterTools`, `Cancel`, `Now`, `Error` | `Hear` joins phrases until a 2-second pause. The bridge registers the `listen` tool with a `Show` callback that puts the question in front of the user. |
+| [`AgentControl.hpp` — `AgentControl`](src/agent/AgentControl.hpp) | `Run`, `Cancel`, `SetOwnWindow`, `ApplySettings`, handler setters; internal `Call`, `Hide`, `Show`, `ForControl` | Agent control's run. See [Architecture](#architecture). |
+
+These classes are used only by `agent_gui.exe`. The console has no Speak or Agent control.
+
 ### Desktop interface
 
 | File / type | Main symbols | Responsibility |
 | --- | --- | --- |
 | [`GuiHost.hpp` — `GuiHost`](src/gui/GuiHost.hpp) | `Create`, `Run`, `Window`; internal `WndProc`, `CreateDevice`, `LoadFont`, `Shutdown` | Native window, DPI scaling, Direct3D resources, fonts, render loop, and cleanup. |
 | [`ChatWindow.hpp` — `ChatWindow`](src/gui/ChatWindow.hpp) | `Draw`; internal `DrawTabs`, `DrawSettings`, `SaveSettings`, `CreateAgent`, `DeleteAgent`, `DrawConfirmation` | Tab management, settings persistence, model selection, and confirmation dialogs. |
-| [`AgentTab.hpp` — `AgentTab`](src/gui/AgentTab.hpp) | `Poll`, `DrawBody`, `NewConversation`, `ApplySettings`, `Answer` | Per-agent display and state, including the agent's body and avatar panel. Internal `Send`, `RunTask`, `DrainInbox`, and `Session::Confirm` connect workers to the UI; `Live` and `SaveLife` advance and save the body, and `Session::Feel` and `Session::CurrentMood` give the worker locked access to it. |
+| [`AgentTab.hpp` — `AgentTab`](src/gui/AgentTab.hpp) | `Poll`, `DrawBody`, `NewConversation`, `ApplySettings`, `Answer` | Per-agent display and state, including the agent's body and avatar panel. Internal `Send`, `RunTask`, `DrainInbox`, and `Session::Confirm` connect workers to the UI; `Live` and `SaveLife` advance and save the body, and `Session::Feel` and `Session::CurrentMood` give the worker locked access to it. `Listen` and `Heard` run Speak on the listener thread, and `DrawInput` and `DrawSpeak` draw the Send, Run task, Control, and Speak buttons. |
 | [`UiCommon.hpp` — `ui`](src/gui/UiCommon.hpp) | `SelectableText::Draw`, `Wrapped`, `Dim`, `Trim`, `ShortPath` | Shared presentation helpers and selectable wrapped text that copies original line breaks. |
 
 The vendored Dear ImGui version is **1.91.8**. This repository adds `ImGui::StyleColorsSofia`, declared in [`imgui.h`](third_party/imgui/imgui.h) and implemented in [`imgui_draw.cpp`](third_party/imgui/imgui_draw.cpp). Preserve that customization when upgrading ImGui. Win32 and DX11 backends and `misc/cpp/imgui_stdlib` are compiled by the build script.
@@ -1089,6 +1249,7 @@ For changes shared by both front ends, add the registration to `ChatAgent::Regis
 - **Execution languages:** update the interpreter mapping in `CodeExecutor`, tool schema/descriptions, and security checks together.
 - **Hormones, feelings, and life states:** add the enum value at the end, before `Count`, and the matching row in `kHormoneInfo`, `kFeelingInfo`, or `kLifeStateInfo`. A new hormone also needs a column in every `kFeelingInfo` row and a bar color in `HormoneColor`. A new state needs a condition in `Evaluate`, a color in `LifeStateColor`, and a clip in each avatar (or a `default.anim`). Report a new feeling from `ChatAgent` or `AutonomousAgent` with `Feel`. Keys are persisted in life files, so do not rename existing ones. Retune with `endocrine_sim`.
 - **Avatars and motion:** add or change files under `data/avatar/<agent>/`; no rebuild is needed. See [Add an avatar for a new agent](#add-an-avatar-for-a-new-agent).
+- **Screen and voice tools elsewhere:** `AgentScreenBridge::RegisterTools(agent)` and `AgentVoiceBridge::RegisterTools(agent, show)` work on any `ChatAgent` or `AgentHarness`, for example to give the console these tools. Register them before the first request, keep the bridges alive as long as the agent, and register them only when the user wants the agent to use the screen or the microphone. Link `d3d11`, `dxgi`, `windowscodecs`, `ole32`, and `runtimeobject`. The process, or the calling thread, must be per-monitor DPI aware. The screen bridge sets this for its own calls.
 - **Render backends:** implement `RenderBackend`, for example with Vulkan. `RenderSystem` and `CommandList` name no graphics API, and the interface comments give the Vulkan object or command for each operation. Keep rendering on the UI thread.
 
 ## Execution controls and data handling
@@ -1109,6 +1270,16 @@ These subprocess limits do not cap Ollama's model memory. Remaining child proces
 
 **These checks are heuristic, not an isolation sandbox.** Processes run with the application's Windows user permissions; the workspace is a default working directory, not a filesystem boundary. A command that runs an existing script is not a comprehensive inspection of that script or its dependencies. Run the application with the permissions appropriate to the work you allow it to perform.
 
+**Agent control is not covered by these checks.** Its clicks and keys go to whatever window is in front, and `CLISecurityChecking` inspects no input. What limits it:
+
+- The control prompt.
+- The hidden file, code, and search tools.
+- The rule that the model must take a screenshot before acting.
+- Ending the run on any user input.
+- **Stop**.
+
+Windows itself blocks input to the lock screen, UAC prompts, and programs run as administrator, unless the agent also runs as administrator. Do not run the GUI as administrator to use Agent control.
+
 Data flow depends on configuration:
 
 - Chat messages, tool results, and retrieved document passages go to the configured Ollama endpoint.
@@ -1119,6 +1290,9 @@ Data flow depends on configuration:
 - Conversation caches are in memory. Successful repeated searches may be reused until eviction or **New chat**, so a repeated web query is not necessarily refreshed.
 - In the GUI, any life state other than Homeostasis adds a short note about the agent's simulated feeling to the user message sent to the endpoint.
 - Life files store hormone levels, time per state, and event counts in plain text. They contain no conversation text.
+- Agent control sends pictures of the first monitor to the Ollama endpoint: whatever it shows, including open documents, messages, and notifications. Pictures are kept only in memory, in the conversation, and the two most recent stay in it.
+- What `listen` hears goes to the endpoint as text. Each Agent control step's message repeats the actions done so far with up to 120 bytes of their arguments, including text typed with `type_text`.
+- Speak and `listen` use Windows' online speech recognition: audio goes to Microsoft under Windows' own privacy terms, not to the Ollama endpoint. The application stores no audio.
 
 ## Packaging and recovery
 
@@ -1133,7 +1307,7 @@ The script rebuilds the executables and recreates `dist/agent/`. It includes the
 
 By default it also includes the knowledge JSON and saved index. `-NoData` excludes those documents and the index. `data/avatar/` is always copied, model files included, so large models enlarge the package; remove avatars you do not need before packaging. Machine settings, configuration backups, life files, workspace outputs, `endocrine_sim.exe`, and `avatar_render.exe` are not copied, so agents start new lives on the destination. `-Zip` also writes `dist/agent.zip`.
 
-The package requires Python and Ollama/models to be installed or reachable on the destination machine. Review the packaged shared endpoint because machine overrides are excluded. Copy the complete folder layout rather than only an executable.
+The package requires Python and Ollama/models to be installed or reachable on the destination machine. The generated `README.txt` lists the chat, embedding, and Agent control models from `settings.txt` to pull. `config/control_prompt.txt` is copied with the other prompts. Review the packaged shared endpoint because machine overrides are excluded. Copy the complete folder layout rather than only an executable.
 
 The packaging script scans files for the packaging computer's username and user-profile path. This is a targeted portability check, not general removal of private content. Custom instructions and documents can still be included. The script currently generates its own `README.txt`; it does not copy this `README.md` or license files. Include applicable project/dependency notices when redistributing.
 
@@ -1149,9 +1323,9 @@ For a deliberate noninteractive reset:
 .\bin\restore_config.exe --yes
 ```
 
-The utility backs up files before replacing shared settings/prompts and removes the current machine's overrides. Backups are written to `config/backup/<timestamp>/`. It preserves custom agents, other machines' settings, the knowledge base/index, life files, and avatar folders.
+The utility backs up files before replacing shared settings and the three prompts (system, autonomous, and Agent control), and removes the current machine's overrides. Backups are written to `config/backup/<timestamp>/`. It preserves custom agents, other machines' settings, the knowledge base/index, life files, and avatar folders.
 
-Recovery writes **built-in settings**, including `llama3.2` and the localhost endpoint, not the repository's committed `settings.txt`. Restart the application and verify the model and endpoint afterward.
+Recovery writes **built-in settings**, including `llama3.2`, `qwen3-vl:4b-instruct` for Agent control, and the localhost endpoint, not the repository's committed `settings.txt`. A prompt without a factory copy in `config/defaults/` is written as the short built-in one. Restart the application and verify the model and endpoint afterward.
 
 ## Troubleshooting
 
@@ -1188,6 +1362,17 @@ Recovery writes **built-in settings**, including `llama3.2` and the localhost en
 | An imported animation was rejected | The file has no tracks that the avatar's rig can play. Rename its bones to match `rig.txt`. |
 | The agent seems stuck in a life state | A new state needs 30 seconds of consistent readings, and levels settle over minutes. To reset, close the window and delete `data/life/<agent>.txt`. |
 | A reply talks about the agent's feelings | The mood note asks the model not to, but small models may still do so. Homeostasis sends no note. |
+| *Speak: Online speech recognition is off* | Windows dictation needs it: *Settings > Privacy & security > Speech*. What you say then goes to Microsoft. |
+| *Speak: Windows has no speech recognizer for …* | Install the speech pack for Windows' speech language: *Settings > Time & language > Language & region*, the language's options, *Speech*. |
+| *Speak: Windows denies the microphone* | Allow the microphone, for desktop apps too: *Settings > Privacy & security > Microphone*. |
+| Speak stops without text | Nothing was heard for 10 seconds. Start talking when the button turns green and says **Speak now**. |
+| Agent control ends at once: *You used the mouse or the keyboard* | Any physical input during a run ends it, even a slight mouse movement. Keep your hands off both until the window returns. |
+| Agent control describes the screen wrongly, or clicks at random | `control_model` must have vision: check `ollama show <model>` for `vision` and `tools`. A text-only model cannot see the pictures. |
+| Agent control clicks a little off target | Small models are imprecise; a larger vision model clicks more accurately. The screen tools handle Windows' display scaling themselves. |
+| Agent control is very slow | Expect 30–90 seconds per model call on a CPU. A GPU with enough memory for the model is much faster. |
+| Agent control cannot see a window | Only the first monitor is captured. Move the window there. |
+| Agent control's clicks or keys do nothing in one program | That program runs as administrator, and Windows drops input to it. |
+| *No picture of the screen* | The screen is locked or a UAC prompt is showing; Windows refuses capture and input then. |
 
 For a local-server connectivity check:
 
@@ -1215,8 +1400,18 @@ A practical Windows smoke check after changes is:
 9. Run `bin\endocrine_sim.exe` and confirm that it ends with `Life file: reads back unchanged` and exit code `0`.
 10. Run `bin\avatar_render.exe --agent Sof_IA --state fight_or_flight --frames 4 --step 0.5 sheet.bmp` and check the frames and printed warnings.
 11. With the GUI open, edit an `.anim` file, confirm the avatar changes within a second, and use **Preview** to check every state.
+12. Click **Speak**, say a sentence when the button turns green, and check the text in the box. Repeat with **Send what I say** checked.
+13. Type `Open Notepad and type hello` and click **Control**. Keep your hands off the mouse and keyboard, and confirm that the window minimizes, Notepad shows `hello`, and the window returns with the result. Run it again and move the mouse during the run: it must end as *Stopped*.
 
 **Documentation review:** this README was prepared from source revision [`0e30ad2`](https://github.com/JC4Job/Local-AI-Agent/tree/0e30ad23fc85b93b51613e65aaef2fff0d3551f6). Windows compilation, GUI execution, and end-to-end model behavior were not verified during that documentation review. The agent body, avatar, animation, and renderer sections, and the `delete_file` and model-setting updates, were added on 2026-11-24 from the working tree. They were checked against the source, but the programs were not built or run for that update.
+
+The voice input and Agent control sections, and the screen, input, and speech code reference, were added on 2026-12-17 from the working tree. For that change, the programs were built with `build.ps1` and checked with test programs:
+
+- Dictation start-up, threading, and error messages were checked, but not dictation of a live voice.
+- An Agent control run against a stand-in Ollama server drove a test window: minimizing, `listen`, clicking, typing, user take-over, the task log, and the tools offered.
+- `qwen3-vl:4b-instruct` was run on a drawn screen without sending input.
+
+A full Agent control run on a real desktop was not part of that check.
 
 ## License and dependencies
 

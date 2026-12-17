@@ -136,7 +136,8 @@ public:
     /*
      * Takes the settings the Settings window saved (`config`: ChatAgentConfig::Load() again) from the next Ask()
      * on, keeping the conversation: the model, the size of the context and of the replies, the tool rounds, the
-     * task steps, the knowledge base limits and the system prompt, which holds an agent's instructions.
+     * task steps, the knowledge base limits, the system prompt, which holds an agent's instructions, and
+     * use_model_crutch, which goes with the model.
      *
      * WARNING: the rest (endpoint, folders, tool descriptions) is not applied: it stays as it was when the
      * agent was made.
@@ -158,6 +159,8 @@ public:
         config_.kb_max_result_chars  = config.kb_max_result_chars;
         config_.system_prompt        = config.system_prompt;
         config_.instructions         = config.instructions;
+        config_.use_model_crutch     = config.use_model_crutch;
+        config_.control_model        = config.control_model;  // not this agent's: Agent control reads it from Settings()
 
         harness_.SetModel(config_.model);
         harness_.SetModelOptions(ChatOptions(config_));
@@ -184,6 +187,23 @@ public:
                       AgentHarness::ToolHandler handler, bool ends_prompt = false) {
         harness_.RegisterTool(name, description, std::move(parameters), std::move(handler), ends_prompt);
     }
+
+    /*
+     * Leaves the tools `names` out of every message from now on: not offered, and refused when called (see
+     * AgentHarness::SetHiddenTools). AgentControl keeps the file, code and search tools out of its runs, so a
+     * small model works the screen only.
+     *
+     * WARNING: do not call this while Ask() is running.
+     */
+    void HideTools(std::unordered_set<std::string> names) { always_hidden_ = std::move(names); }
+
+    /*
+     * A line of TaskLog() for what a tool registered from outside did (AgentControl's clicks and typing), felt
+     * as Did, so AutonomousAgent's next step knows it is done.
+     *
+     * WARNING: from the thread that runs Ask(), as a tool handler.
+     */
+    void LogAction(std::string line) { Done(std::move(line), Feeling::Did); }
 
     // What the last Ask() did: tool calls made, and whether the model replied at all.
     const AgentHarness::PromptStats& LastAsk() const { return harness_.LastPrompt(); }
@@ -242,8 +262,10 @@ public:
         internet_searched_  = false;
         internet_requested_ = false;
         task_log_.clear();
-        const FileTask file = FindFileTask(prompt);
+        // The word lists only with use_model_crutch: without it the model has every tool and chooses alone.
+        const FileTask file = config_.use_model_crutch ? FindFileTask(prompt) : FileTask{};
         delete_task_ = file.deletes;
+        std::unordered_set<std::string> hidden = always_hidden_;
         if (file.Found()) {
             // The words found, so a message taken for a file task by mistake shows why.
             Report("[File task (\"" + file.action + "\", \"" + file.object + "\"): the searches are left out, so "
@@ -251,10 +273,9 @@ public:
                    (file.deletes ? std::string(". It asks to delete: delete_file, and write_file may not empty a "
                                                "file instead]")
                                  : std::string("]")));
-            harness_.SetHiddenTools({"search_knowledge_base", "search_internet"});
-        } else {
-            harness_.SetHiddenTools({});
+            hidden.insert({"search_knowledge_base", "search_internet"});
         }
+        harness_.SetHiddenTools(std::move(hidden));
         return ContinueTask(prompt);
     }
 
@@ -277,7 +298,7 @@ public:
     std::string ContinueTask(const std::string& prompt, std::unordered_set<std::string> only_tools = {}) {
         searched_this_prompt_.clear();
         repeated_actions_ = 0;
-        if (!internet_requested_ && AsksForInternet(prompt)) {
+        if (config_.use_model_crutch && !internet_requested_ && AsksForInternet(prompt)) {
             internet_requested_ = true;
             Report("[The message asks for the internet: it is searched first]");
         }
@@ -412,6 +433,7 @@ private:
     std::unordered_set<std::string> actions_this_conversation_;
     int                             repeated_actions_ = 0;
     std::vector<std::string>        task_log_;     // see TaskLog
+    std::unordered_set<std::string> always_hidden_;  // see HideTools
     /*
      * The script write_file saved last, as execute_code runs it (its name when it is in the workspace): what a
      * bare "python" runs; see SavedScriptCommand.
@@ -654,6 +676,8 @@ private:
      * one of file_task_objects ("create a python script", "apague o arquivo velho.txt"), and it does not ask for
      * a search too (the internet, or a word of search_words). Apart from that, whether it asks to delete
      * (file_delete_actions). Plain word matching, as AsksForInternet; the lists are in config\settings.txt.
+     *
+     * NOTE: both run only with use_model_crutch (StartTask, ContinueTask).
      */
     FileTask FindFileTask(const std::string& prompt) const {
         const std::vector<std::string> words = Words(prompt);
