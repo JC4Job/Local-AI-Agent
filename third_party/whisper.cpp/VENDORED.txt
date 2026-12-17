@@ -1,0 +1,19 @@
+whisper.cpp v1.9.6 (https://github.com/ggml-org/whisper.cpp, tag v1.9.6, 2026-11-23), MIT license (LICENSE).
+
+Only what a CPU build on x86-64 Windows needs, in upstream's layout:
+  include/whisper.h
+  src/whisper.cpp, whisper-arch.h, whisper-logging.h, aneforge/ (compiled, empty off Apple)
+  ggml/include/*.h
+  ggml/src/*.c, *.cpp, *.h                     ggml-base and ggml (the backend registry)
+  ggml/src/ggml-cpu/ with amx/, tiled/, llamafile/, arch/x86/
+
+Added here, as there is no CMake:
+  ggml/src/ggml-version.h   what CMake writes from ggml-version.h.in
+  build-config.h            WHISPER_VERSION, forced into src/whisper.cpp with -include
+
+build.ps1 compiles it with g++/gcc (MSYS2 UCRT64), static, CPU only, no OpenMP (ggml's own thread pool), for
+AVX2 + FMA + F16C + BMI2 (Intel Haswell / AMD Zen and later): the defines and flags ggml's CMake uses for a
+non-native x86 build with those options. Only src/speech/ includes whisper.h.
+
+To update: take the same files from a newer release, keep the two added ones, and check ggml/src/CMakeLists.txt
+and ggml/src/ggml-cpu/CMakeLists.txt for new sources and defines.
