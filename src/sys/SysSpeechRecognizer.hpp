@@ -258,6 +258,9 @@ private:
                 return "No internet connection: Windows' dictation works online.";
             case ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_MicrophoneUnavailable:
                 return "No microphone is available: plug one in, or turn it on in Settings > System > Sound.";
+            case ABI::Windows::Media::SpeechRecognition::SpeechRecognitionResultStatus_Unknown:
+                return "Windows' dictation failed without saying why. If Online speech recognition was turned on "
+                       "after this program started, close the program and open it again; otherwise try again.";
             default:
                 return "Windows could not make out speech (status " + std::to_string(static_cast<int>(status)) + ").";
         }
