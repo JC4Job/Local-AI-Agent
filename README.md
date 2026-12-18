@@ -38,7 +38,7 @@ The application implements its own tool-calling harness, retrieval index, execut
 - **Streaming replies:** display model output as it arrives, with tool activity and cancellation support.
 - **Multiple agent tabs:** independent conversations and worker threads, with persistent agent definitions.
 - **Autonomous tasks:** work through a goal over several steps, with completion, repetition, failure, and step-limit checks.
-- **Agent control:** in the desktop window, a vision model works the computer's screen on a goal. It takes screenshots, moves the mouse, clicks, drags, scrolls, types text, and presses keys. It can ask you a question aloud and hear your answer. Moving the mouse or pressing a key takes the computer back.
+- **Agent control:** in the desktop window, a vision model works the computer's screen on a goal. It takes screenshots, moves the mouse, clicks, drags, scrolls, types text, and presses keys. It can ask you a question aloud and hear your answer. Pressing **Pause/Break** takes the computer back.
 - **Voice input:** what you say is written into the message box, and can be sent as soon as you stop talking. A goal for Agent control can be spoken too. whisper.cpp makes out the words on this computer, so nothing you say leaves it and no internet is needed.
 - **Document retrieval:** BM25 keyword search combined with embedding similarity using reciprocal rank fusion.
 - **Incremental indexing:** reuse unchanged passages and embeddings, with a persistent binary index and resumable embedding generation.
@@ -327,7 +327,9 @@ What happens during a run:
 3. When it needs something only you know or must decide, such as a name, a choice, or a password, it calls `listen`. The window comes back above the other windows, showing the question under *"<agent> asks you: say your answer"*. Speak the answer when the **Speak** button says **Speak now**. The window minimizes again afterward. The prompt tells the model never to guess a password.
 4. The run ends when the model calls `finish`. It also ends when it stalls or reaches `autonomous_max_steps`, when you press **Stop**, or when you take the computer back. The window returns, and the result appears as *"Agent control: <outcome>"*.
 
-**Take the computer back by moving the mouse or pressing a key.** The next screen action is refused and the run ends as *Stopped*, with the summary starting *"You used the mouse or the keyboard, so the agent let go of the computer."* Any physical input counts, even a small nudge of the mouse, so keep your hands off the mouse and keyboard while it works.
+**Take the computer back by pressing Pause/Break.** The run ends at once as *Stopped*, with the summary starting *"You pressed Pause/Break, so the agent let go of the computer."* An action already under way finishes first. No other input counts: moving the mouse or pressing other keys does not stop the agent, because Windows cannot tell your input from the agent's own. The key is held only during a run, and the window in front never receives it. The agent cannot press it: `press_keys` refuses it. On a laptop without a Pause key, use its Fn combination (often Fn+B, Fn+P, or Fn+Shift+Scroll Lock), or the **Stop** button.
+
+If another program, or Agent control in another tab, already holds Pause/Break, the run does not start and an error says so.
 
 Each step is a Run task step (see [Autonomous tasks](#autonomous-tasks)): up to `max_tool_rounds` rounds of tool calls, and at most `autonomous_max_steps` steps. Every action that worked is added to the task's list of what is done. The next step's message repeats that list, so the model does not redo work. Actions also report the `did` feeling to the agent's body. Like a task, a run reports `goal_given` when it starts, and `goal_done`, `goal_missed`, `stopped`, or `no_reply` when it ends. Refused actions and screenshots report no feeling.
 
@@ -361,7 +363,8 @@ Every action waits half a second for the screen to respond, then returns *what i
 An action is refused, with a reason the model reads (*Not done: ...*), when:
 
 - No screenshot has been taken yet: positions would be guesses.
-- The user used the mouse or keyboard since the last tool. This ends the run, as described above.
+- `press_keys` names `pause`, the user's key to take the computer back.
+- The user took the computer back. Every later tool call is refused, and the run ends.
 - A position is outside 0–1000, or a key name is unknown.
 - Windows refuses input because the screen is locked or a UAC prompt is showing.
 
@@ -1047,7 +1050,7 @@ Agent control has three layers: the system, a bridge to the model, and the run.
   - `SendInput` moves the mouse, clicks, and sends keys.
 - **Speech** (`src/speech/`). The program sees only the `SpeechToText` interface. Behind it, `WhisperSpeech` records a phrase through Windows' wave input, checks it for speech with the Silero voice detector, and transcribes it with whisper.cpp. `WindowsSpeech` uses Windows' WinRT dictation. The folder compiles as one object of its own, so no whisper or WinRT header reaches the rest of the program.
 - **Bridges** (`AgentScreenBridge`, `AgentVoiceBridge`). Each turns a system layer, or the speech interface, into tools that it registers on anything with `RegisterTool`, a `ChatAgent` or an `AgentHarness`. A tool returns `AgentHarness::ToolResult`, which carries text and base64 pictures; the harness sends the pictures in the message's `images` field.
-- **The run** (`AgentControl`). It is an `AutonomousAgent` whose model, prompt, and tools are replaced, and every tool call goes through it. It minimizes the GUI window around the run, restores the window for `listen`, records each action in the task log, and cancels the run when the screen bridge reports that the user took over.
+- **The run** (`AgentControl`). It is an `AutonomousAgent` whose model, prompt, and tools are replaced, and every tool call goes through it. It minimizes the GUI window around the run, restores the window for `listen`, records each action in the task log, and holds Pause/Break for the run (`HotKey`), cancelling the run when the user presses it.
 
 `AgentTab` owns one `AgentVoiceBridge` per tab, shared by **Speak** and Agent control's `listen`, and one `AgentControl`. Speak listens on a separate listener thread. Agent control runs on the tab's worker, like a task. Each tab's bridge has its own speech engine, made from the settings by `AgentVoiceBridge::Use`. The whisper model is loaded once and shared by every tab; each tab has its own whisper state, so tabs can transcribe at the same time.
 
@@ -1131,6 +1134,7 @@ System layer: no model or agent types, usable on their own.
 | [`SysCursorCoordinator.hpp` — `CursorCoordinator`](src/sys/SysCursorCoordinator.hpp) | `NormalizedToPixel`, `PixelToNormalized`, `Position`, `MoveTo`, `MoveSmooth`, `SetMonitorRect` | Map the model's 0–1000 positions to virtual-desktop pixels and back, and move the pointer. |
 | [`SysClickHandler.hpp` — `ClickHandler`](src/sys/SysClickHandler.hpp) | `Click`, `Drag`, `Scroll`, `Button` | Mouse buttons and wheel through `SendInput`. Each action moves the pointer first. |
 | [`SysKeyboardHandler.hpp` — `KeyboardHandler`](src/sys/SysKeyboardHandler.hpp) | `Type`, `Press`, `Parse`, `KeyCode`, `Receiver` | Type UTF-8 text as Unicode characters, independent of the keyboard layout, and press named keys and combinations. `Receiver` names the foreground window. |
+| [`SysHotKey.hpp` — `HotKey`](src/sys/SysHotKey.hpp) | `Held` | One system-wide key (`RegisterHotKey`) that calls a handler, on its own thread, while the object lives. Agent control's Pause/Break. |
 Speech (`src/speech/`, compiled on its own from [`SpeechToText.cpp`](src/speech/SpeechToText.cpp); the rest of the program includes only `SpeechToText.hpp`):
 
 | File / type | Main symbols | Responsibility |
@@ -1144,7 +1148,7 @@ Bridges and the run:
 
 | File / type | Main symbols | Responsibility |
 | --- | --- | --- |
-| [`AgentScreenBridge.hpp` — `AgentScreenBridge`](src/agent/AgentScreenBridge.hpp) | `RegisterTools`, `UserActed`; internal `Look`, `Act`, `Ready`, `Check`, `DpiAware` | The seven screen tools. A thread-local per-monitor DPI awareness keeps clicks on target on scaled displays. The bridge refuses to act before a screenshot or after user input, which `GetLastInputInfo` detects. |
+| [`AgentScreenBridge.hpp` — `AgentScreenBridge`](src/agent/AgentScreenBridge.hpp) | `RegisterTools`, `kTakeBackKey`; internal `Look`, `Act`, `Ready`, `Check`, `DpiAware` | The seven screen tools. A thread-local per-monitor DPI awareness keeps clicks on target on scaled displays. The bridge refuses to act before a screenshot, and `press_keys` refuses the user's take-back key (Pause/Break). |
 | [`AgentVoiceBridge.hpp` — `AgentVoiceBridge`](src/agent/AgentVoiceBridge.hpp) | `Use`, `Init`, `Hear`, `RegisterTools`, `Cancel`, `Now`, `Error` | `Hear` takes everything said until a 2-second pause, from the `SpeechToText` engine that `Use` set. `Use` can switch engines while a `Hear` runs. The bridge registers the `listen` tool with a `Show` callback that puts the question in front of the user. |
 | [`AgentControl.hpp` — `AgentControl`](src/agent/AgentControl.hpp) | `Run`, `Cancel`, `SetOwnWindow`, `ApplySettings`, handler setters; internal `Call`, `Hide`, `Show`, `ForControl` | Agent control's run. See [Architecture](#architecture). |
 
@@ -1409,7 +1413,7 @@ What Speak's messages mean:
 | An imported animation was rejected | The file has no tracks that the avatar's rig can play. Rename its bones to match `rig.txt`. |
 | The agent seems stuck in a life state | A new state needs 30 seconds of consistent readings, and levels settle over minutes. To reset, close the window and delete `data/life/<agent>.txt`. |
 | A reply talks about the agent's feelings | The mood note asks the model not to, but small models may still do so. Homeostasis sends no note. |
-| Agent control ends at once: *You used the mouse or the keyboard* | Any physical input during a run ends it, even a slight mouse movement. Keep your hands off both until the window returns. |
+| Agent control does not start: *another program ... holds the Pause/Break key* | Another program registered Pause/Break as a hot key, or Agent control is running in another tab. Close that program, or wait for the other run to end. |
 | Agent control describes the screen wrongly, or clicks at random | `control_model` must have vision: check `ollama show <model>` for `vision` and `tools`. A text-only model cannot see the pictures. |
 | Agent control clicks a little off target | Small models are imprecise; a larger vision model clicks more accurately. The screen tools handle Windows' display scaling themselves. |
 | Agent control is very slow | Expect 30–90 seconds per model call on a CPU. A GPU with enough memory for the model is much faster. |
@@ -1444,7 +1448,7 @@ A practical Windows smoke check after changes is:
 10. Run `bin\avatar_render.exe --agent Sof_IA --state fight_or_flight --frames 4 --step 0.5 sheet.bmp` and check the frames and printed warnings.
 11. With the GUI open, edit an `.anim` file, confirm the avatar changes within a second, and use **Preview** to check every state.
 12. Click **Speak**, say a sentence when the button turns green, and check the text in the box. Repeat with **Send what I say** checked.
-13. Type `Open Notepad and type hello` and click **Control**. Keep your hands off the mouse and keyboard, and confirm that the window minimizes, Notepad shows `hello`, and the window returns with the result. Run it again and move the mouse during the run: it must end as *Stopped*.
+13. Type `Open Notepad and type hello` and click **Control**. Confirm that the window minimizes, Notepad shows `hello`, and the window returns with the result, ending as *Finished*. Run it again and move the mouse during the run: it must go on. Run it a third time and press Pause/Break: it must end as *Stopped*, with *You pressed Pause/Break* in the summary.
 
 ### Speak moved from Windows dictation to whisper.cpp (December 2026)
 
