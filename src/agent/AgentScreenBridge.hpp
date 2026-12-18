@@ -32,8 +32,7 @@
  * WARNING: the model acts on the user's real screen with the user's rights, and the keyboard reaches what
  * execute_code's checks guard (CLISecurityChecking): Win+R or a terminal runs any command typed. Register the
  * tools only when the user asked the agent to work the computer. Two guards: no action before a screenshot (its
- * positions would be guesses), and none when the user used the mouse or keyboard since the last tool (they are
- * using the computer, and the keys would go to their window).
+ * positions would be guesses), and never the user's key to take the computer back (kTakeBackKey).
  *
  * Needs d3d11, dxgi, windowscodecs and ole32 at link time.
  */
@@ -93,10 +92,14 @@ public:
     }
 
     /*
-     * The last tool was refused because the user used the mouse or the keyboard (Ready): they took the
-     * computer back. AgentControl ends its run on it. False again after the next screenshot.
+     * The user's key to take the computer back (Pause/Break), which AgentControl holds (HotKey) while the agent
+     * works. press_keys refuses it: the agent's own press would end its run.
+     *
+     * NOTE: a key no program asks for, and that the agent has no reason to press. The user's mouse and other keys
+     * do not count: Windows cannot tell them from the agent's own (SendInput), which ended runs at the agent's
+     * first click.
      */
-    bool UserActed() const { return user_acted_; }
+    static constexpr WORD kTakeBackKey = VK_PAUSE;
 
 private:
     /*
@@ -109,8 +112,6 @@ private:
     CursorCoordinator cursor_;
     ClickHandler      mouse_;           // after cursor_, which it holds
     FrameData         frame_;           // the last picture, its buffer reused; width 0 until the model first looks
-    DWORD             last_input_ = 0;  // Windows' last input time when the last tool ended (see Ready)
-    bool              user_acted_ = false;  // see UserActed
     uint32_t          max_side_;
 
     /*
@@ -202,6 +203,9 @@ private:
             return "Not done: keys must be key names joined by +, such as enter, tab, esc, backspace, delete, up, "
                    "down, pagedown, home, end, f5, ctrl+c, alt+tab, shift+tab, win, or one character.";
         }
+        if (key == kTakeBackKey || std::find(held.begin(), held.end(), kTakeBackKey) != held.end()) {
+            return "Not done: pause is the user's key to stop you. Use another key.";
+        }
         const std::string refused = Ready();
         if (!refused.empty()) {
             return refused;
@@ -213,23 +217,9 @@ private:
                        " in \"" + into + "\".");
     }
 
-    /*
-     * Why no action can go ahead now, empty when one can.
-     *
-     * NOTE: the tools' own input is over before a tool ends (kSettleMs), so input after it came from the user.
-     * Windows' last input time catches their clicks and keys too, where the pointer's position caught only moves.
-     */
-    std::string Ready() {
-        if (frame_.width == 0) {
-            return "Not done: call screenshot first, to see the screen you act on.";
-        }
-        if (LastInput() != last_input_) {
-            last_input_ = LastInput();
-            user_acted_ = true;
-            return "Not done: the user used the mouse or the keyboard since your last tool, so they are using the "
-                   "computer. Call screenshot, then try again.";
-        }
-        return {};
+    // Why no action can go ahead now, empty when one can.
+    std::string Ready() const {
+        return frame_.width == 0 ? "Not done: call screenshot first, to see the screen you act on." : std::string();
     }
 
     /*
@@ -250,22 +240,15 @@ private:
     // The screen after an action that `worked`, with `done` in front; or why it did not work.
     ToolResult Act(bool worked, const std::string& done) {
         if (!worked) {
-            last_input_ = LastInput();  // part of it may have gone through
             return "Not done: Windows refused the input. The screen is locked, or a UAC prompt shows.";
         }
         Sleep(kSettleMs);
         return Look(done + " ");
     }
 
-    /*
-     * `done`, then the screen now: the picture, and where the pointer is, as the picture does not show it. Ends
-     * every tool that ran: takes note of Windows' last input time, for Ready.
-     */
+    // `done`, then the screen now: the picture, and where the pointer is, as the picture does not show it.
     ToolResult Look(const std::string& done) {
-        const bool seen = capturer_.Grab(frame_);
-        last_input_ = LastInput();
-        user_acted_ = false;
-        if (!seen) {
+        if (!capturer_.Grab(frame_)) {
             return done + "No picture of the screen: Windows refuses it now (it is locked, or a UAC prompt shows). "
                           "Call screenshot again in a moment.";
         }
@@ -282,13 +265,6 @@ private:
                                              : std::string("The mouse pointer is on another monitor.")));
         result.images.push_back(Img_Base64(png));
         return result;
-    }
-
-    // When Windows last got input, from the user or from a program (SendInput counts; SetCursorPos does not).
-    static DWORD LastInput() {
-        LASTINPUTINFO info{sizeof(info), 0};
-        GetLastInputInfo(&info);
-        return info.dwTime;
     }
 
     // The whole number `key` of the model's arguments; `fallback` when there is none. Small models quote numbers ("500").

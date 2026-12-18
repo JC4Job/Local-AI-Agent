@@ -7,12 +7,14 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <string>
 #include <utility>
 
 #include "agent/AgentScreenBridge.hpp"
 #include "agent/AgentVoiceBridge.hpp"
 #include "agent/AutonomousAgent.hpp"
+#include "sys/SysHotKey.hpp"
 
 /*
  * AgentControl - the agent works the computer for the user, on a goal: it looks at the screen, clicks, types and
@@ -34,8 +36,9 @@
  * The front end's own window is minimized while the agent works, so the model neither sees it nor clicks it,
  * and comes back when the model asks the user something (listen) and when the run ends.
  *
- * WARNING: the user takes the computer back by using the mouse or the keyboard: the next screen tool refuses
- * (AgentScreenBridge::Ready) and the run ends, Stopped. Cancel() ends it too.
+ * WARNING: the user takes the computer back with Pause/Break (AgentScreenBridge::kTakeBackKey), held for the
+ * run (HotKey): the run ends at once, Stopped, as Cancel() ends it. The mouse and the other keys do not: Windows
+ * cannot tell the user's from the agent's own. No run starts while another program has the key.
  *
  * WARNING: the agent acts with the user's rights (see AgentScreenBridge): start a run only when the user asked.
  */
@@ -84,11 +87,24 @@ public:
      */
     Result Run(const std::string& goal) {
         taken_over_ = false;
-        Hide();
-        Result result = task_.Run(goal);
+        Result result;
+        {
+            // Only around the work: a press after it would mark a finished run as taken over
+            const HotKey back(AgentScreenBridge::kTakeBackKey, [this] {
+                taken_over_ = true;
+                Cancel();
+            });
+            if (!back.Held()) {
+                result.summary = "Error: Agent control did not start. Another program, or Agent control in another "
+                                 "tab, holds the Pause/Break key, the key that takes the computer back.";
+                return result;  // Failed, which the front end shows as an error
+            }
+            Hide();
+            result = task_.Run(goal);
+        }
         Show();
         if (taken_over_) {
-            result.summary = "You used the mouse or the keyboard, so the agent let go of the computer." +
+            result.summary = "You pressed Pause/Break, so the agent let go of the computer." +
                              (result.summary.empty() ? std::string() : "\n\n" + result.summary);
         }
         return result;
@@ -121,14 +137,18 @@ private:
     AgentVoiceBridge& voice_;
     AutonomousAgent   task_;                // after screen_, whose tools it holds
     HWND              window_     = nullptr;
-    bool              taken_over_ = false;  // a tool refused for the user's mouse or keyboard in this run
+    std::atomic<bool> taken_over_{false};  // the user pressed kTakeBackKey in this run, on HotKey's thread
 
     /*
-     * One call of a screen or voice tool: the window back while listen asks the user, the run ended when the
-     * user's mouse or keyboard refused the call, and what the call did put in TaskLog, so the next steps do not
-     * do it again.
+     * One call of a screen or voice tool: the window back while listen asks the user, and what the call did put
+     * in TaskLog, so the next steps do not do it again. None after the user took the computer back.
      */
     AgentHarness::ToolResult Call(const std::string& name, const AgentHarness::ToolHandler& tool, const json& args) {
+        if (taken_over_) {
+            // again: a press before the run's first step is forgotten when the run starts (AutonomousAgent::Work)
+            task_.Cancel();
+            return "Not done: the user took the computer back.";
+        }
         const bool asks = name == "listen";
         if (asks) {
             Show();
@@ -137,10 +157,7 @@ private:
         if (asks) {
             Hide();
         }
-        if (screen_.UserActed()) {
-            taken_over_ = true;
-            task_.Cancel();
-        } else if (name != "screenshot" && result.text.rfind("Not done", 0) != 0) {
+        if (name != "screenshot" && result.text.rfind("Not done", 0) != 0) {
             // listen's whole answer; a screen tool's first sentence ("Clicked the left button."), not the picture's
             const size_t end = asks ? std::string::npos : result.text.find(". ");
             task_.Chat().LogAction(name + " " + Clip(args.dump(), kLogArgsBytes) + ": " +
