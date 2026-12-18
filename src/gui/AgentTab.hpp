@@ -812,8 +812,8 @@ private:
             ImGui::SetTooltip("Agent control: the agent works this computer for you on the goal in the box, on the\n"
                               "screen: it looks, clicks and types, step by step, until it is done (at most %d steps).\n"
                               "With the box empty, say the goal. This window gets out of the way meanwhile, and\n"
-                              "comes back when the agent asks you something or ends. Move the mouse or press a key\n"
-                              "to take the computer back. Model: %s, which needs vision.",
+                              "comes back when the agent asks you something or ends. Press Pause/Break to take the\n"
+                              "computer back. Model: %s, which needs vision.",
                               task_max_steps_, Settings().control_model.c_str());
         }
         DrawSpeak(half);
@@ -829,8 +829,8 @@ private:
                                   : stage == SpeechToText::Working ? "Writing what you said..."
                                   : stage != SpeechToText::Idle    ? "Listening..."
                                   : stopping_ ? "Stopping: a running tool finishes first (at most a few seconds)."
-                                  : control_  ? "The agent is working the computer. Move the mouse or press a key "
-                                                "to take it back."
+                                  : control_  ? "The agent is working the computer. Press Pause/Break to take it "
+                                                "back."
                                   : task_     ? "The agent is working on the task alone. Stop ends it; you can type "
                                                 "your next message, or use the other agents, meanwhile."
                                   : busy_     ? "The agent is working. Stop interrupts it; you can type your next "
